@@ -127,7 +127,12 @@ abstract class SST_Abstract_Cart {
 				$cart_items = $package['cart_items'];
 
 				foreach ( $cart_items as $index => $item ) {
-					$tax_total = $tax_totals[ $index ];
+					$tax_total = is_array( $tax_totals ) ? ( $tax_totals[ $index ] ?? null ) : null;
+					// A missing or invalid amount is different from a valid zero-tax quote.
+					if ( ! is_numeric( $tax_total ) || ! is_finite( (float) $tax_total ) ) {
+						continue;
+					}
+
 					switch ( $item['type'] ) {
 						case 'shipping':
 							$this->set_shipping_tax(
@@ -722,14 +727,14 @@ abstract class SST_Abstract_Cart {
 		// A package lookup submits one cart. Never accept an empty, unrelated,
 		// or partial successful response as a zero-tax quote.
 		if ( ! isset( $response['items'] ) || ! is_array( $response['items'] ) || 1 !== count( $response['items'] ) ) {
-			throw new UnexpectedValueException( $invalid_response );
+			throw new UnexpectedValueException( $invalid_response ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
 		}
 
 		$cart = reset( $response['items'] );
 		if ( ! is_array( $cart ) || ( $cart['cartId'] ?? null ) !== $expected_cart['cartId']
 			|| ! isset( $cart['lineItems'] ) || ! is_array( $cart['lineItems'] )
 			|| count( $cart['lineItems'] ) !== count( $expected_cart['lineItems'] ) ) {
-			throw new UnexpectedValueException( $invalid_response );
+			throw new UnexpectedValueException( $invalid_response ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
 		}
 
 		$expected_indices = array_fill_keys( array_column( $expected_cart['lineItems'], 'index' ), true );
@@ -740,7 +745,7 @@ abstract class SST_Abstract_Cart {
 			if ( ! ( is_int( $index ) || ( is_string( $index ) && ctype_digit( $index ) ) )
 				|| ! isset( $expected_indices[ $index ] ) || array_key_exists( $index, $tax_amounts )
 				|| ! is_numeric( $amount ) || ! is_finite( (float) $amount ) ) {
-				throw new UnexpectedValueException( $invalid_response );
+				throw new UnexpectedValueException( $invalid_response ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
 			}
 			$tax_amounts[ $index ] = $amount;
 		}
