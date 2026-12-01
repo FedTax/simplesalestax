@@ -92,6 +92,19 @@ function sst_verify_deferred_capture( $config, $storage ) {
 		$notes = wc_get_order_notes( array( 'order_id' => $order->get_id(), 'type' => 'internal' ) );
 		return count( array_filter( $notes, function ( $note ) use ( $message ) { return $message === $note->content; } ) );
 	};
+	$edit_panel = function ( $order ) {
+		$user = get_current_user_id();
+		$admins = get_users( array( 'role' => 'administrator', 'number' => 1, 'fields' => 'ID' ) );
+		wp_set_current_user( $admins[0] );
+		ob_start();
+		try {
+			sst_render_tax_meta_box( new SST_Order( $order->get_id() ) );
+			return ob_get_contents();
+		} finally {
+			ob_end_clean();
+			wp_set_current_user( $user );
+		}
+	};
 
 	$set( 'capture_trigger', 'both' );
 	$order = $create();
@@ -104,7 +117,10 @@ function sst_verify_deferred_capture( $config, $storage ) {
 	$check( $state( $order )['action'] && $state( $other )['action'] !== $state( $order )['action'], 'Two orders require independent queued jobs' );
 	$overdue = $state( $order );
 	$overdue['due'] = time() - 901;
-	$check( 'Overdue' === SST_Deferred_Capture::label( $overdue ), 'Stalled cron is visible on page read' );
+	$order->update_meta_data( SST_Deferred_Capture::META, $overdue );
+	$order->save_meta_data();
+	$panel = $edit_panel( $order );
+	$check( str_contains( $panel, 'Overdue' ) && str_contains( $panel, 'Capture in TaxCloud' ), 'Stalled cron and immediate recovery appear together on the order' );
 	$items = $order->get_items();
 	$item = reset( $items );
 	$item->set_quantity( 3 );
@@ -178,6 +194,9 @@ function sst_verify_deferred_capture( $config, $storage ) {
 		$check( 'retry' === $next['status'] && $index + 1 === $next['attempt'] && $next['due'] >= $before + $delay
 			&& $next['due'] <= time() + $delay, 'Retry delay, Retry-After and attempt counter' );
 	}
+	$panel = $edit_panel( $order );
+	$check( str_contains( $panel, 'Retry scheduled' ) && str_contains( $panel, 'HTTP 429' )
+		&& str_contains( $panel, 'Next retry:' ) && str_contains( $panel, 'tab=action-scheduler' ), 'Order shows the failure, next retry and scheduler link' );
 	$failed = $run( $order );
 	$check( 'attention' === $failed['status'] && 1 === $note_count( $order, $failed['error'] ), 'Exhaustion leaves one terminal note' );
 	$check( ActionScheduler_Store::STATUS_FAILED === ActionScheduler::store()->get_status( $failed['action'] ), 'Terminal failure is recorded by Action Scheduler' );
@@ -193,6 +212,22 @@ function sst_verify_deferred_capture( $config, $storage ) {
 	SST_Deferred_Capture::flush();
 	remove_filter( 'pre_as_schedule_single_action', $reject, 999 );
 	$check( 'attention' === $state( $order )['status'] && 0 === $state( $order )['action'], 'Failed enqueue visible immediately' );
+	$check( true === ( new SST_Order( $order ) )->capture_data_import_manually(), 'Failed enqueue can be recovered from the order' );
+
+	$order = $create();
+	SST_Deferred_Capture::flush();
+	$abort = function () {
+		throw new RuntimeException( 'Fixture worker interruption' );
+	};
+	add_action( SST_Deferred_Capture::HOOK, $abort, 1 );
+	try {
+		$before = $http;
+		$interrupted = $run( $order );
+		$check( 'attention' === $interrupted['status'] && $http === $before
+			&& 1 === $note_count( $order, $interrupted['error'] ), 'Unexpected worker failure leaves one recovery note' );
+	} finally {
+		remove_action( SST_Deferred_Capture::HOOK, $abort, 1 );
+	}
 
 	foreach ( array( 'capture_orders_in_taxcloud' => 'no', 'disable_integration' => 'yes', 'data_mover' => false, 'tc_key' => 'different' ) as $key => $value ) {
 		$order = $create();
@@ -245,6 +280,9 @@ function sst_verify_deferred_capture( $config, $storage ) {
 		$held = $run( $order );
 		$check( ! is_wp_error( $refund ) && 'attention' === $held['status'] && in_array( $refund->get_id(), $held['refunds'], true )
 			&& $http === $before, 'Refund hook holds full and partial refunds without HTTP' );
+		$panel = $edit_panel( $order );
+		$check( str_contains( $panel, 'Needs attention' ) && str_contains( $panel, 'Refund ' . $refund->get_id() )
+			&& ! str_contains( $panel, 'Capture in TaxCloud' ), 'Refund hold explains reconciliation on the order' );
 	}
 	$order = $create();
 	SST_Deferred_Capture::flush();

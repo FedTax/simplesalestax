@@ -19,6 +19,13 @@ def ms(value):
     return f'{value:,.2f}'
 
 
+def api_report(calls, heading):
+    print(f'\n| {heading} | HTTP status | Calls | Median ms | p95 ms |')
+    print('|---|---:|---:|---:|---:|')
+    for (route, status), durations in sorted(calls.items()):
+        print(f'| {route} | {status} | {len(durations)} | {ms(statistics.median(durations))} | {ms(percentile(durations, .95))} |')
+
+
 def report(rows):
     groups = collections.defaultdict(list)
     for row in rows:
@@ -44,16 +51,13 @@ def report(rows):
             for call in row.get('calls', []):
                 if call['capture']:
                     count += 1
-                    calls[(mode, call['route'], str(call['status']))].append(call['ms'])
+                    calls[(f'{mode} · {call["route"]}', str(call['status']))].append(call['ms'])
         print(f'| {mode} | {trigger} | {packages} | {"on" if enabled else "off"} | {len(valid)} / {len(attempts)} | '
               f'{len(attempts) - len(valid)} ({timeouts}) | {ms(statistics.median(request_ms) if valid else None)} | '
               f'{ms(percentile(request_ms, .95))} | {ms(difference)} | {ms(statistics.median(cap_ms) if valid else None)} | '
               f'{ms(percentile(cap_ms, .95))} | {count} |')
 
-    print('\n| Capture API operation | HTTP status | Calls | Median ms | p95 ms |')
-    print('|---|---:|---:|---:|---:|')
-    for (mode, route, status), durations in sorted(calls.items()):
-        print(f'| {mode} · {route} | {status} | {len(durations)} | {ms(statistics.median(durations))} | {ms(percentile(durations, .95))} |')
+    api_report(calls, 'Capture API operation')
     failures = collections.Counter(row['error'] for row in rows if not row['ok'])
     for message, count in failures.items():
         print(f'\n{count} failed sample(s) · {message}')
@@ -78,6 +82,11 @@ def background_report(baseline, deferred):
                   f'{ms(statistics.median(control))} | {ms(statistics.median(times))} | {ms(percentile(times, .95))} | '
                   f'{ms(statistics.median(control) - statistics.median(times))} | {calls} | '
                   f'{ms(statistics.median(confirmations))} | {ms(percentile(confirmations, .95))} |')
+    worker_calls = collections.defaultdict(list)
+    for row in deferred:
+        for call in row.get('worker_calls', []):
+            worker_calls[(call['route'], str(call['status']))].append(call['ms'])
+    api_report(worker_calls, 'Worker API operation')
     failures = collections.Counter(r['error'] for r in deferred if not r['ok'])
     for message, count in failures.items():
         print(f'\n{count} failed sample(s) · {message}')

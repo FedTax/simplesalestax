@@ -1,5 +1,7 @@
 # DEV-6611 capture timing and recovery study
 
+See the [LocalWP timing results](RESULTS.md), [staging API timing results](STAGING-RESULTS.md), [manual staging storefront benchmark](MANUAL-STAGING-RESULTS.md), [six-product staging checkout comparison](MULTI-PRODUCT-STAGING-RESULTS.md), [Stripe test-card checkout benchmark](STRIPE-STAGING-RESULTS.md), and [checkout timing before and after scheduling](CHECKOUT-WAIT-STAGING-RESULTS.md).
+
 The driver exercises LocalWP's WordPress front controller through a private PHP CGI process. Processing samples place an order through WooCommerce Store API checkout with cash on delivery. Completed samples time a separate WooCommerce Orders REST update after checkout. Both modes use TaxCloud V3. A single-package cart contains two units of the same product. A split cart contains two equally priced products assigned to different origins.
 
 The timing copy instruments the call to `SST_Order::do_capture()` in the order controller. Each request records elapsed wall time, PHP request time and the duration and status of every TaxCloud HTTP call, including Data Import's existence checks. Measurements use fresh orders and randomized ordering of the 16 comparison groups within each repetition. Successful samples contribute to the median and nearest-rank p95. The added request time is the difference between the capture-on and capture-off medians in the same group.
