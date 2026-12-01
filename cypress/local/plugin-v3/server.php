@@ -382,6 +382,10 @@ add_filter( 'pre_http_request', function( $preempt, $args, $url ) {
     if ( 'POST' === $method ) {
       $status = 201;
       $result = array_merge( $body, array( 'connectionId' => rawurldecode( $match[1] ) ) );
+      if ( 'missing-exemption' === ( $context['failure'] ?? false ) ) { unset( $result['exemption'] ); }
+      if ( 'taxed-exemption' === ( $context['failure'] ?? false ) ) {
+        $result['lineItems'][0]['tax'] = array( 'amount' => 10, 'rate' => 0.1 );
+      }
       $state['orders'][ $body['orderId'] ] = $result;
     }
     else {
