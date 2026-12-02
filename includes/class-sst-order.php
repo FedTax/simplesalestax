@@ -1748,19 +1748,24 @@ class SST_Order extends SST_Abstract_Cart {
 			return '';
 		}
 
+		foreach ( $package['cart_items'] as $item ) {
+			if ( 0.0 !== (float) $item['tax']['amount'] ) {
+				return '';
+			}
+		}
+
 		$certificate_id = $this->get_certificate_id() ?: ( $package['certificate_id'] ?? '' );
+		// Data Import checkout has no certificate selector. Resolve a saved
+		// certificate for this customer and destination before uploading.
+		if ( '' === $certificate_id && $customer_id > 0 ) {
+			$certificate_id = SST_Certificates::get_default_certificate_id_for_state( $package['destination']['state'], $customer_id );
+		}
 		if ( SST_SINGLE_PURCHASE_CERT_ID === $certificate_id ) {
 			$certificate    = $this->get_single_purchase_certificate();
 			$certificate_id = $certificate ? $certificate->getCertificateID() : '';
 		}
 		if ( ! SST_Certificates::is_valid_certificate_id( $certificate_id ) ) {
 			return '';
-		}
-
-		foreach ( $package['cart_items'] as $item ) {
-			if ( 0.0 !== (float) $item['tax']['amount'] ) {
-				return '';
-			}
 		}
 
 		$certificate = $certificate ?? new ExemptionCertificateBase( $certificate_id );
@@ -1918,7 +1923,18 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 
 			if ( ! $this->matches_data_import_upload( $remote, $payload, $connection ) ) {
-				return new WP_Error( 'sst_capture_mismatch', __( 'TaxCloud returned an order that could not be matched to this upload. Review the order in TaxCloud before retrying.', 'simple-sales-tax' ) );
+				SST_Logger::order_log(
+					'TaxCloud Data Import response did not match the upload.',
+					$this->order->get_id(),
+					array(
+						'order_id'           => $id,
+						'expected_exemption' => $payload['exemption'] ?? null,
+						'returned_exemption' => $remote['exemption'] ?? null,
+						'expected_tax'       => array_column( $payload['lineItems'], 'tax' ),
+						'returned_tax'       => is_array( $remote['lineItems'] ?? null ) ? array_column( $remote['lineItems'], 'tax' ) : array(),
+					)
+				);
+				return new WP_Error( 'sst_capture_mismatch', __( 'TaxCloud returned an order that could not be matched to this upload. The order already exists in TaxCloud. Review its certificate and tax amounts with TaxCloud support. If a correction is needed, have support void the TaxCloud order before retrying capture.', 'simple-sales-tax' ) );
 			}
 			$upload['confirmed'][ $id ] = true;
 			$saved = wp_json_encode( $upload );
