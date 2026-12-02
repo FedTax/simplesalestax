@@ -2,6 +2,14 @@ Changelog for Simple Sales Tax
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+- [8.4.24] - 2026-12-03 =
+
+Fixed:
+- [DEV-10680] Fix WooCommerce QIT Security, Validation, and WordPress.org Plugin Check failures (#492)
+- [DEV-10692] Prevent duplicate tax on WooCommerce subscription renewals (#493)
+- [DEV-10722] Preserve WooCommerce checkout and capture taxes in Data Import mode (#491)
+
+
 - [8.4.23] - 2026-11-20 =
 
 Added:
