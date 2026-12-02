@@ -188,6 +188,14 @@ add_action( 'template_redirect', function() {
   if ( ! $context || 'fixture' !== $context['mode'] || empty( $context['checkoutExemption'] ) ) { return; }
   wp_send_json_success( array( 'certificateId' => WC()->session->get( 'sst_certificate_id', '' ) ) );
 }, 0 );
+// Model a tax provider marking the buyer exempt while Data Import owns upload.
+add_action( 'woocommerce_before_calculate_totals', function() {
+  $context = sst_e2e_context();
+  if ( ! empty( $context['dataImportStorefront'] ) && 'fixture' === $context['mode']
+    && get_current_user_id() === (int) $context['customerId'] && WC()->customer ) {
+    WC()->customer->set_is_vat_exempt( true );
+  }
+}, 100 );
 // Test emails never go to a mail transport.
 add_filter( 'pre_wp_mail', function( $result ) { return sst_e2e_context() ? true : $result; } );
 add_filter( 'sst_package_order_id', function( $id, $order, $key ) {
@@ -382,6 +390,10 @@ add_filter( 'pre_http_request', function( $preempt, $args, $url ) {
     if ( 'POST' === $method ) {
       $status = 201;
       $result = array_merge( $body, array( 'connectionId' => rawurldecode( $match[1] ) ) );
+      if ( 'missing-exemption' === ( $context['failure'] ?? false ) ) { unset( $result['exemption'] ); }
+      if ( 'taxed-exemption' === ( $context['failure'] ?? false ) ) {
+        $result['lineItems'][0]['tax'] = array( 'amount' => 10, 'rate' => 0.1 );
+      }
       $state['orders'][ $body['orderId'] ] = $result;
     }
     else {

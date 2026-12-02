@@ -2,6 +2,15 @@ Changelog for Simple Sales Tax
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+- [Unreleased] =
+
+Fixed:
+- [DEV-10762] Attach the customer's saved destination-state exemption certificate when capturing zero-tax Data Import orders, including storefront checkout orders.
+- Preserve authorized certificate selections on Data Import orders and explain how to resolve TaxCloud capture mismatches.
+
+Changed:
+- In-flight Data Import uploads saved before this exemption fix may require TaxCloud support review if their order has a saved certificate and the original upload already reached TaxCloud. The capture recovery check preserves the existing remote order and prevents duplicate uploads.
+
 - [8.4.23] - 2026-11-20 =
 
 Added:

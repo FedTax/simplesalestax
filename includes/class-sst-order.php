@@ -1605,6 +1605,12 @@ class SST_Order extends SST_Abstract_Cart {
 			$this->order->get_data(),
 			array_flip( array( 'customer_id', 'billing', 'shipping', 'currency', 'date_created', 'date_completed', 'total', 'total_tax' ) )
 		);
+		$certificate_id = $this->get_certificate_id();
+		if ( $certificate_id ) {
+			$data['certificate_id'] = SST_SINGLE_PURCHASE_CERT_ID === $certificate_id
+				? $this->get_single_purchase_certificate()
+				: $certificate_id;
+		}
 		foreach ( $this->order->get_items( array( 'line_item', 'shipping', 'fee' ) ) as $item ) {
 			$item_data = $item->get_data();
 			unset( $item_data['meta_data'] );
@@ -1731,6 +1737,44 @@ class SST_Order extends SST_Abstract_Cart {
 	}
 
 	/**
+	 * Get the certificate for an imported package with no tax charged in WooCommerce.
+	 *
+	 * @param array $package Package with refreshed line taxes.
+	 * @return string Certificate ID, or an empty string.
+	 */
+	private function get_data_import_certificate_id( $package ) {
+		$customer_id = (int) $package['customer_id'];
+		if ( $customer_id !== (int) $this->order->get_customer_id() ) {
+			return '';
+		}
+
+		foreach ( $package['cart_items'] as $item ) {
+			if ( 0.0 !== (float) $item['tax']['amount'] ) {
+				return '';
+			}
+		}
+
+		$certificate_id = $this->get_certificate_id() ?: ( $package['certificate_id'] ?? '' );
+		// Data Import checkout has no certificate selector. Resolve a saved
+		// certificate for this customer and destination before uploading.
+		if ( '' === $certificate_id && $customer_id > 0 ) {
+			$certificate_id = SST_Certificates::get_default_certificate_id_for_state( $package['destination']['state'], $customer_id );
+		}
+		if ( SST_SINGLE_PURCHASE_CERT_ID === $certificate_id ) {
+			$certificate    = $this->get_single_purchase_certificate();
+			$certificate_id = $certificate ? $certificate->getCertificateID() : '';
+		}
+		if ( ! SST_Certificates::is_valid_certificate_id( $certificate_id ) ) {
+			return '';
+		}
+
+		$certificate = $certificate ?? new ExemptionCertificateBase( $certificate_id );
+		return SST_Certificates::certificate_covers_state( $certificate, $package['destination']['state'], $customer_id )
+			? $certificate_id
+			: '';
+	}
+
+	/**
 	 * Prepare and validate the entire upload before creating any remote orders.
 	 *
 	 * @return array|WP_Error
@@ -1798,6 +1842,10 @@ class SST_Order extends SST_Abstract_Cart {
 				'deliveredBySeller' => ! empty( $package['delivered_by_seller'] ),
 				'lineItems'         => $package['cart_items'],
 			);
+			$certificate_id = $this->get_data_import_certificate_id( $package );
+			if ( $certificate_id ) {
+				$payloads[ $id ]['exemption'] = array( 'exemptionId' => $certificate_id, 'isExempt' => true );
+			}
 			if ( is_wp_error( $api->prepare_item_for_request( $payloads[ $id ] ) ) ) {
 				return $invalid;
 			}
@@ -1875,7 +1923,18 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 
 			if ( ! $this->matches_data_import_upload( $remote, $payload, $connection ) ) {
-				return new WP_Error( 'sst_capture_mismatch', __( 'TaxCloud returned an order that could not be matched to this upload. Review the order in TaxCloud before retrying.', 'simple-sales-tax' ) );
+				SST_Logger::order_log(
+					'TaxCloud Data Import response did not match the upload.',
+					$this->order->get_id(),
+					array(
+						'order_id'           => $id,
+						'expected_exemption' => $payload['exemption'] ?? null,
+						'returned_exemption' => $remote['exemption'] ?? null,
+						'expected_tax'       => array_column( $payload['lineItems'], 'tax' ),
+						'returned_tax'       => is_array( $remote['lineItems'] ?? null ) ? array_column( $remote['lineItems'], 'tax' ) : array(),
+					)
+				);
+				return new WP_Error( 'sst_capture_mismatch', __( 'TaxCloud returned an order that could not be matched to this upload. The order already exists in TaxCloud. Review its certificate and tax amounts with TaxCloud support. If a correction is needed, have support void the TaxCloud order before retrying capture.', 'simple-sales-tax' ) );
 			}
 			$upload['confirmed'][ $id ] = true;
 			$saved = wp_json_encode( $upload );
@@ -1935,6 +1994,20 @@ class SST_Order extends SST_Abstract_Cart {
 			|| ! is_array( $remote['lineItems'] ?? null )
 		) {
 			return false;
+		}
+
+		if ( isset( $payload['exemption']['exemptionId'] ) ) {
+			$certificate_id = $remote['exemption']['exemptionId'] ?? null;
+			if ( ! is_string( $certificate_id )
+				|| 0 !== strcasecmp( $certificate_id, $payload['exemption']['exemptionId'] )
+				|| false === ( $remote['exemption']['isExempt'] ?? null ) ) {
+				return false;
+			}
+			foreach ( $remote['lineItems'] as $item ) {
+				if ( 0.0 !== (float) ( $item['tax']['amount'] ?? 0 ) ) {
+					return false;
+				}
+			}
 		}
 
 		$lines = static function ( $items ) {

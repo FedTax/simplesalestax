@@ -22,7 +22,10 @@ module.exports = (on, config) => {
       throw new Error('Plugin E2E tests require localhost, or an explicitly configured LocalWP .local site.');
     }
     Object.assign(config, {
-      specPattern: productBundles ? 'cypress/local/plugin-v3/product-bundles.cy.js' : 'cypress/local/plugin-v3/plugin.cy.js',
+      specPattern: productBundles ? 'cypress/local/plugin-v3/product-bundles.cy.js' : [
+        'cypress/local/plugin-v3/plugin.cy.js',
+        'cypress/local/plugin-v3/data-import-exemption.cy.js',
+      ],
       experimentalInteractiveRunEvents: true,
       viewportWidth: 1440,
       viewportHeight: 1000,
