@@ -47,7 +47,7 @@ if ( 'setup' === $action ) {
   $result = array_intersect_key( $context, array_flip( array( 'username', 'password', 'productId', 'customerId', 'mode', 'localwp' ) ) );
   foreach ( array( 'cartClassic', 'checkoutClassic', 'cartBlock', 'checkoutBlock' ) as $key ) { $result[ $key ] = get_permalink( $context[ $key ] ); }
 } elseif ( 'configure' === $action ) {
-  foreach ( array( 'dataMover', 'blocks', 'unconfigured', 'showExempt', 'checkoutExemption', 'rateLimit', 'manualCaptureOnly', 'classicCaptureEditor' ) as $key ) { if ( isset( $input[ $key ] ) ) { $context[ $key ] = (bool) $input[ $key ]; } }
+  foreach ( array( 'dataMover', 'blocks', 'unconfigured', 'showExempt', 'checkoutExemption', 'rateLimit', 'manualCaptureOnly', 'classicCaptureEditor', 'dataImportStorefront' ) as $key ) { if ( isset( $input[ $key ] ) ) { $context[ $key ] = (bool) $input[ $key ]; } }
   if ( array_key_exists( 'failure', $input ) ) {
     if ( ! in_array( $input['failure'], array( false, true, 'capture', 'refund', 'missing-exemption', 'taxed-exemption' ), true ) ) { throw new Exception( 'Unknown fixture failure.' ); }
     if ( 'live' === $context['mode'] && false !== $input['failure'] ) { throw new Exception( 'Failure injection is fixture only.' ); }
@@ -74,12 +74,12 @@ if ( 'setup' === $action ) {
   }
   $order->save();
   $result = array( 'id' => $order->get_id(), 'url' => $order->get_edit_order_url() );
-} elseif ( 'dataImportExemptionOrder' === $action ) {
+} elseif ( 'dataImportExemptionOrder' === $action || 'dataImportExemptionCustomer' === $action ) {
   if ( 'fixture' !== $context['mode'] || empty( $context['dataMover'] ) || empty( $context['manualCaptureOnly'] ) ) {
     throw new Exception( 'Data Import exemption orders require the manual capture fixture profile.' );
   }
   $selection = $input['selection'] ?? 'order';
-  if ( ! in_array( $selection, array( 'order', 'package', 'none' ), true ) ) { throw new Exception( 'Unknown certificate selection.' ); }
+  if ( ! in_array( $selection, array( 'order', 'package', 'none', 'no-certificate' ), true ) ) { throw new Exception( 'Unknown certificate selection.' ); }
   $certificate_id = wp_generate_uuid4();
   $address = array( 'first_name' => 'Cypress', 'last_name' => 'Reseller', 'country' => 'US',
     'address_1' => '1 Main St', 'city' => 'Chicago', 'state' => 'IL', 'postcode' => '60601',
@@ -90,30 +90,42 @@ if ( 'setup' === $action ) {
     'createdDate' => gmdate( 'c' ), 'states' => array( array( 'abbreviation' => 'IL' ) ),
     'address' => array( 'line1' => '1 Main St', 'city' => 'Chicago', 'state' => 'IL', 'zip' => '60601', 'countryCode' => 'US' ) );
   $remote = get_option( 'sst_cypress_v3_remote', array( 'certificates' => array(), 'carts' => array(), 'orders' => array() ) );
-  $remote['certificates'][ $certificate_id ] = $certificate;
+  // Isolate each case from certificates left by earlier cases for this buyer.
+  $remote['certificates'] = array_filter( $remote['certificates'], function( $saved ) use ( $context ) {
+    return (string) $context['customerId'] !== (string) $saved['customerId'];
+  } );
+  if ( 'no-certificate' !== $selection ) { $remote['certificates'][ $certificate_id ] = $certificate; }
   update_option( 'sst_cypress_v3_remote', $remote, false );
   SST_Certificates::delete_certificates( $context['customerId'] );
-  $order = new WC_Order();
-  $order->set_customer_id( $context['customerId'] );
-  $order->set_created_via( 'admin' );
-  $order->set_address( $address, 'billing' );
-  $order->set_address( $address, 'shipping' );
-  $item_id = $order->add_product( wc_get_product( $context['productId'] ), 1 );
-  $order->calculate_totals( false );
-  $order->set_status( 'processing' );
-  if ( 'order' === $selection ) { $order->update_meta_data( '_wootax_exempt_cert', $certificate_id ); }
-  if ( 'package' === $selection ) {
-    // Model a legacy checkout package whose certificate was saved on the package.
-    ( new SST_Order( $order ) )->set_packages( array( array(
-      'api_version' => 'v3', 'customer_id' => $context['customerId'], 'certificate_id' => $certificate_id,
-      'origin' => $certificate['address'], 'destination' => $certificate['address'],
-      'cart_items' => array( array( 'type' => 'line_item', 'cart_id' => $item_id, 'index' => 0,
-        'itemId' => (string) $context['productId'], 'price' => 100, 'quantity' => 1, 'tic' => 0,
-        'tax' => array( 'amount' => 0, 'rate' => 0 ) ) ),
-    ) ) );
+  if ( 'dataImportExemptionCustomer' === $action ) {
+    foreach ( $address as $key => $value ) {
+      update_user_meta( $context['customerId'], 'billing_' . $key, $value );
+      update_user_meta( $context['customerId'], 'shipping_' . $key, $value );
+    }
+    $result = array( 'certificateId' => $certificate_id );
+  } else {
+    $order = new WC_Order();
+    $order->set_customer_id( $context['customerId'] );
+    $order->set_created_via( 'admin' );
+    $order->set_address( $address, 'billing' );
+    $order->set_address( $address, 'shipping' );
+    $item_id = $order->add_product( wc_get_product( $context['productId'] ), 1 );
+    $order->calculate_totals( false );
+    $order->set_status( 'processing' );
+    if ( 'order' === $selection ) { $order->update_meta_data( '_wootax_exempt_cert', $certificate_id ); }
+    if ( 'package' === $selection ) {
+      // Model a legacy checkout package whose certificate was saved on the package.
+      ( new SST_Order( $order ) )->set_packages( array( array(
+        'api_version' => 'v3', 'customer_id' => $context['customerId'], 'certificate_id' => $certificate_id,
+        'origin' => $certificate['address'], 'destination' => $certificate['address'],
+        'cart_items' => array( array( 'type' => 'line_item', 'cart_id' => $item_id, 'index' => 0,
+          'itemId' => (string) $context['productId'], 'price' => 100, 'quantity' => 1, 'tic' => 0,
+          'tax' => array( 'amount' => 0, 'rate' => 0 ) ) ),
+      ) ) );
+    }
+    $order->save();
+    $result = array( 'id' => $order->get_id(), 'url' => $order->get_edit_order_url(), 'certificateId' => $certificate_id );
   }
-  $order->save();
-  $result = array( 'id' => $order->get_id(), 'url' => $order->get_edit_order_url(), 'certificateId' => $certificate_id );
 } elseif ( 'productBundlesSetup' === $action ) {
   if ( 'fixture' !== $context['mode'] || ! class_exists( 'WC_Product_Bundle' ) ) {
     throw new Exception( 'Install and activate WooCommerce Product Bundles on the local fixture site.' );

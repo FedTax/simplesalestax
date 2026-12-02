@@ -61,6 +61,7 @@ namespace {
 		public static $during_upload;
 		public static $capture_allowed = true;
 		public static $denied_cap = '';
+		public static $logs = array();
 
 		public static function reset( $version = null ) {
 			self::$v1 = self::$v3 = self::$transients = array();
@@ -74,6 +75,7 @@ namespace {
 			self::$during_upload = null;
 			self::$capture_allowed = true;
 			self::$denied_cap = '';
+			self::$logs = array();
 			WC_Order::$persisted_meta = array();
 			WC_Order::$fees = 1;
 			WC_Order::$status = 'completed';
@@ -204,7 +206,7 @@ namespace {
 	class SST_Logger {
 		public static function add() {}
 		public static function debug() {}
-		public static function order_log() {}
+		public static function order_log( $message, $order_id, $context = array() ) { Routing_Http::$logs[] = $context; }
 	}
 	class SST_Rate_Limit {
 		public static $count = 0;
@@ -667,7 +669,10 @@ namespace {
 	$certificate_upload_cases = array(
 		'Stored package certificate'     => array( $certificate_id, '', 'IL', 0, true, true ),
 		'Stored order certificate'       => array( '', $certificate_id, 'IL', 0, true, true ),
-		'Zero tax without a selection'   => array( '', '', 'IL', 0, true, false ),
+		'Customer certificate at capture' => array( '', '', 'IL', 0, true, true ),
+		'Zero tax with no certificate'   => array( '', '', 'IL', 0, false, false ),
+		'No selection outside covered state' => array( '', '', 'WI', 0, true, false ),
+		'No selection with tax charged' => array( '', '', 'IL', 1.20, true, false ),
 		'Certificate for another state'  => array( $certificate_id, '', 'WI', 0, true, false ),
 		"Another customer's certificate" => array( $certificate_id, '', 'IL', 0, false, false ),
 		'WooCommerce charged tax'        => array( $certificate_id, '', 'IL', 1.20, true, false ),
@@ -699,6 +704,20 @@ namespace {
 		expect_same( $tax, $remote['lineItems'][0]['tax']['amount'], "$label: WooCommerce tax amount is preserved" );
 	}
 
+	// Imported checkout packages predate the admin's certificate selection.
+	Routing_Http::reset( 'v3' );
+	SST_Settings::set( 'data_mover', true );
+	SST_Certificates::set_certificates( 42, array( $certificate_id => $resale_certificate ) );
+	$routing_order = new WC_Order();
+	$routing_order->meta['_wootax_packages'] = array( $exempt_package );
+	$_POST = array( 'exempt_cert' => $certificate_id );
+	( new SST_Order_Controller() )->save_certficiate( 42 );
+	expect_same( $certificate_id, $routing_order->get_meta( '_wootax_exempt_cert' ), 'Data Import admin save preserves an owned certificate despite unexempted packages' );
+	$_POST = array( 'exempt_cert' => 'ffffffff-ffff-ffff-ffff-ffffffffffff' );
+	( new SST_Order_Controller() )->save_certficiate( 42 );
+	expect_same( $certificate_id, $routing_order->get_meta( '_wootax_exempt_cert' ), 'Data Import admin save rejects a certificate outside the customer list' );
+	$_POST = array();
+
 	foreach ( array( 'missing-exemption', 'taxed-exemption' ) as $fault ) {
 		Routing_Http::reset( 'v3' );
 		SST_Settings::set( 'data_mover', true );
@@ -712,13 +731,42 @@ namespace {
 		$order->set_certificate_id( $certificate_id );
 		$order->set_packages( array( $exempt_package ) );
 		$order->save_meta_data();
-		expect_same( 'sst_capture_mismatch', $order->capture_data_import_manually()->get_error_code(), "$fault: remote tax treatment does not match the upload" );
+		$error = $order->capture_data_import_manually();
+		expect_same( 'sst_capture_mismatch', $error->get_error_code(), "$fault: remote tax treatment does not match the upload" );
+		expect_same( true, false !== strpos( $error->get_error_message(), 'have support void the TaxCloud order' ), "$fault: mismatch explains how to correct the remote order" );
+		$diagnostic = end( Routing_Http::$logs );
+		expect_same( array( array( 'amount' => 0.0, 'rate' => 0.0 ) ), $diagnostic['expected_tax'], "$fault: diagnostic records the uploaded tax" );
+		expect_same( 'taxed-exemption' === $fault ? 1.20 : 0, $diagnostic['returned_tax'][0]['amount'], "$fault: diagnostic records the remote tax" );
 		expect_same( 'pending', $order->get_taxcloud_status(), "$fault: the order remains pending" );
 
 		Routing_Http::$v3 = array();
 		expect_same( 'sst_capture_mismatch', $order->capture_data_import_manually()->get_error_code(), "$fault: retry still reports the mismatch" );
 		expect_same( array( 'GET' ), array_column( Routing_Http::$v3, 0 ), "$fault: retry does not reupload an existing order" );
 	}
+
+	// A pre-release recovery snapshot has no certificate in its fingerprint.
+	// If that request reached TaxCloud, an upgrade must retain it for review.
+	Routing_Http::reset( 'v3' );
+	SST_Settings::set( 'data_mover', true );
+	Routing_Http::$import = true;
+	Routing_Http::$import_fault = 'lost';
+	SST_Certificates::set_certificates( 42, array( $certificate_id => $resale_certificate ) );
+	$wc_order = new WC_Order();
+	$order = new Routing_Order( $wc_order );
+	$order->set_certificate_id( $certificate_id );
+	$order->set_packages( array( $package ) );
+	$order->save_meta_data();
+	expect_same( true, is_wp_error( $order->capture_data_import_manually() ), 'Lost response retains recovery data' );
+	$legacy_data = $wc_order->get_data();
+	foreach ( $wc_order->get_items( array( 'line_item', 'shipping', 'fee' ) ) as $item ) {
+		$legacy_data['items'][ $item->get_id() ] = $item->get_data();
+	}
+	$upload = json_decode( WC_Order::$persisted_meta['_wootax_data_import_upload'], true );
+	$upload['fingerprint'] = hash( 'sha256', wp_json_encode( $legacy_data ) );
+	WC_Order::$persisted_meta['_wootax_data_import_upload'] = wp_json_encode( $upload );
+	Routing_Http::$v3 = array();
+	expect_same( 'sst_capture_changed', $order->capture_data_import_manually()->get_error_code(), 'Legacy certificate snapshot with a remote order requires review' );
+	expect_same( array( 'GET' ), array_column( Routing_Http::$v3, 0 ), 'Upgrade recovery never duplicates the remote order' );
 
 	// A late tax provider can leave zero tax in checkout packages. Older
 	// classic orders can record shipping tax only in the order summary.

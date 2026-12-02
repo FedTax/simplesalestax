@@ -5,16 +5,7 @@ describe('DEV-10762 Data Import exemption capture', () => {
   let site;
   let recordOffset;
 
-  before(function () {
-    if (!fixture) this.skip();
-    task('begin').then((info) => {
-      site = info;
-      Cypress.env('pluginV3Run', info.run);
-    });
-  });
-
-  beforeEach(() => {
-    task('configure', { dataMover: true, manualCaptureOnly: true, failure: false });
+  const loginAdmin = () => {
     cy.session([Cypress.env('pluginV3Run'), 'exemption-admin'], () => {
       cy.visit('/wp-login.php');
       cy.setCookie('sst_e2e_run', site.run);
@@ -31,13 +22,26 @@ describe('DEV-10762 Data Import exemption capture', () => {
       });
     });
     cy.setCookie('sst_e2e_run', site.run);
+  };
+
+  before(function () {
+    if (!fixture) this.skip();
+    task('begin').then((info) => {
+      site = info;
+      Cypress.env('pluginV3Run', info.run);
+    });
+  });
+
+  beforeEach(() => {
+    task('configure', { dataMover: true, manualCaptureOnly: true, failure: false });
+    loginAdmin();
     task('records').then((rows) => { recordOffset = rows.length; });
     cy.intercept('POST', '/wp-admin/admin-ajax.php', (request) => {
       if (String(request.body).includes('action=sst_capture_order')) request.alias = 'capture';
     });
   });
 
-  afterEach(() => task('configure', { dataMover: false, manualCaptureOnly: false, failure: false }));
+  afterEach(() => task('configure', { dataMover: false, manualCaptureOnly: false, failure: false, dataImportStorefront: false }));
   after(() => { if (fixture) task('end'); });
 
   const capture = (success) => {
@@ -47,8 +51,8 @@ describe('DEV-10762 Data Import exemption capture', () => {
     });
   };
 
-  for (const selection of ['order', 'package']) {
-    it(`uploads the Illinois resale certificate saved on the ${selection} and preserves zero tax`, () => {
+  for (const selection of ['order', 'package', 'none']) {
+    it(`uploads the Illinois resale certificate with ${selection} selection and preserves zero tax`, () => {
       task('dataImportExemptionOrder', { selection }).then(({ id, url, certificateId }) => {
         cy.visit(url);
         cy.get('.sst-taxcloud-status').should('have.text', 'Pending');
@@ -78,8 +82,8 @@ describe('DEV-10762 Data Import exemption capture', () => {
     });
   }
 
-  it('keeps a zero-tax order without a selected certificate free of an exemption claim', () => {
-    task('dataImportExemptionOrder', { selection: 'none' }).then(({ url }) => {
+  it('keeps a zero-tax order without a saved customer certificate free of an exemption claim', () => {
+    task('dataImportExemptionOrder', { selection: 'no-certificate' }).then(({ url }) => {
       cy.visit(url);
       capture(true);
       task('records').then((rows) => {
@@ -90,6 +94,69 @@ describe('DEV-10762 Data Import exemption capture', () => {
     });
   });
 
+  for (const selectInAdmin of [false, true]) {
+    it(`captures a storefront Data Import order using the ${selectInAdmin ? 'admin-selected' : 'customer’s saved'} certificate`, () => {
+      task('configure', { dataImportStorefront: true });
+      task('dataImportExemptionCustomer', { selection: 'none' }).then(({ certificateId }) => {
+        cy.clearCookies();
+        cy.visit('/wp-login.php');
+        cy.setCookie('sst_e2e_run', site.run);
+        cy.request({
+          method: 'POST', url: '/wp-login.php', form: true, log: false,
+          body: { log: site.username, pwd: site.password, 'wp-submit': 'Log In', testcookie: '1' },
+        });
+        cy.visit(`/?add-to-cart=${site.productId}`);
+        cy.visit(site.checkoutClassic);
+        cy.get('#exemption-certificate-input').should('not.exist');
+        cy.get('#billing_first_name').clear().type('Cypress');
+        cy.get('#billing_last_name').clear().type('Reseller');
+        cy.get('#billing_phone').clear().type('3125550100');
+        cy.get('.blockUI', { timeout: 60000 }).should('not.exist');
+        cy.get('#payment_method_cheque').check({ force: true });
+        cy.get('#place_order').click();
+        cy.location('pathname', { timeout: 60000 }).should('include', '/order-received/');
+        cy.location('pathname').then((pathname) => {
+          const id = Number(pathname.match(/order-received\/(\d+)/)[1]);
+          task('order', { id }).then((order) => {
+            expect(order.certificate).to.equal('');
+            expect(order.tax).to.equal(0);
+            expect(order.packages).not.to.be.empty;
+            expect(order.packages.every((pkg) => !pkg.certificate_id)).to.equal(true);
+          });
+          loginAdmin();
+          cy.visit(`/wp-admin/post.php?post=${id}&action=edit`);
+          if (selectInAdmin) {
+            // WooCommerce disables certificate editing for Processing orders.
+            // Save an editable status before selecting a certificate as an admin.
+            cy.get('#order_status').select('wc-pending', { force: true });
+            cy.get('#save-order, button.save_order').first().click();
+            cy.get('#order_status').should('have.value', 'wc-pending');
+            cy.get('#exempt_cert option').should('have.length.greaterThan', 1);
+            cy.get('#exempt_cert').should('not.be.disabled').select(certificateId, { force: true }).should('have.value', certificateId);
+            cy.intercept('POST', /\/wp-admin\/(?:admin|post)\.php(?:\?|$)/, (request) => {
+              expect(new URLSearchParams(request.body).get('exempt_cert')).to.equal(certificateId);
+            }).as('saveCertificate');
+          }
+          cy.get('#order_status').select('wc-processing', { force: true });
+          cy.get('#save-order, button.save_order').first().click();
+          if (selectInAdmin) {
+            cy.wait('@saveCertificate');
+            task('order', { id }).its('certificate').should('eq', certificateId);
+          }
+          capture(true);
+          cy.get('.sst-taxcloud-status').should('have.text', 'Captured');
+          task('records').then((rows) => {
+            const uploads = rows.slice(recordOffset).filter((row) => row.method === 'POST' && /\/connections\/:connection\/orders$/.test(row.path));
+            expect(uploads).to.have.length(1);
+            expect(uploads[0].request.exemption).to.deep.equal({ exemptionId: certificateId, isExempt: true });
+            expect(uploads[0].request.lineItems.every((line) => line.tax.amount === 0)).to.equal(true);
+          });
+          task('order', { id }).its('tax').should('eq', 0);
+        });
+      });
+    });
+  }
+
   for (const failure of ['missing-exemption', 'taxed-exemption']) {
     it(`reports ${failure} and retries without creating another remote order`, () => {
       task('dataImportExemptionOrder').then(({ id, url }) => {
@@ -98,6 +165,7 @@ describe('DEV-10762 Data Import exemption capture', () => {
         capture(false);
         cy.get('.sst-taxcloud-status').should('have.text', 'Pending');
         cy.get('.sst-capture-result').should('contain.text', 'could not be matched');
+        cy.get('.sst-capture-result').should('contain.text', 'have support void the TaxCloud order');
         cy.reload();
         cy.get('.sst-taxcloud-status').should('have.text', 'Pending');
         capture(false);

@@ -43,6 +43,7 @@ function get_current_user_id() { return $GLOBALS['acting_user_id']; }
 function get_user_by( $field, $id ) { return in_array( $id, array( 1, 42 ), true ) ? (object) array( 'ID' => $id ) : false; }
 function wp_json_encode( $value ) { return json_encode( $value ); }
 function sst_get_api_version() { return 'v1'; }
+function sst_integration_mode() { return 'realtime'; }
 function wc_get_orders() { return array( 123 ); }
 function sst_unslash( $value ) {
 	while ( strstr( $value, '\\\\' ) ) { $value = stripslashes( $value ); }
