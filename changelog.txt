@@ -5,9 +5,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). This p
 - [8.4.24] - 2026-12-03 =
 
 Fixed:
+- [DEV-10762] Attach the customer's saved destination-state exemption certificate when capturing zero-tax Data Import orders, including storefront checkout orders (#495)
+- [DEV-10762] Preserve authorized certificate selections on Data Import orders and explain how to resolve TaxCloud capture mismatches (#495)
 - [DEV-10680] Fix WooCommerce QIT Security, Validation, and WordPress.org Plugin Check failures (#492)
 - [DEV-10692] Prevent duplicate tax on WooCommerce subscription renewals (#493)
 - [DEV-10722] Preserve WooCommerce checkout and capture taxes in Data Import mode (#491)
+
+Changed:
+- [DEV-10762] In-flight Data Import uploads saved before this exemption fix may require TaxCloud support review if their order has a saved certificate and the original upload already reached TaxCloud. The capture recovery check preserves the existing remote order and prevents duplicate uploads (#495)
+
 
 
 - [8.4.23] - 2026-11-20 =

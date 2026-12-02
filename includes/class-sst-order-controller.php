@@ -320,7 +320,14 @@ class SST_Order_Controller {
 			return;
 		}
 		if ( $certificate_id && SST_SINGLE_PURCHASE_CERT_ID !== $certificate_id ) {
-			$packages = $order->get_packages();
+			if ( 'data_mover' === sst_integration_mode() ) {
+				// Imported checkout packages have no certificate selection. Check
+				// ownership here and let capture validate each destination.
+				if ( $customer_id < 1 || ! SST_Certificates::get_certificate( $certificate_id, $customer_id ) ) {
+					return;
+				}
+			}
+			$packages = 'data_mover' === sst_integration_mode() ? array() : $order->get_packages();
 			if ( $packages ) {
 				$applied = false;
 				foreach ( $packages as $package ) {
