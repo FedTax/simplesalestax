@@ -20,7 +20,7 @@ final class SimpleSalesTax {
 	 *
 	 * @var string
 	 */
-	    public $version = '8.4.23';
+	    public $version = '8.4.24';
 
 	/**
 	 * The singleton plugin instance.
