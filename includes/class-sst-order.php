@@ -126,6 +126,58 @@ class SST_Order extends SST_Abstract_Cart {
 	}
 
 	/**
+	 * Calculate the total a renewal gateway will charge. International renewals
+	 * outside TaxCloud's coverage and Data Import keep WooCommerce's own taxes.
+	 *
+	 * @throws RuntimeException When an applicable real-time quote is incomplete.
+	 */
+	public function calculate_renewal_totals() {
+		$this->set_packages( array() );
+		$calculated = $this->calculate_taxes();
+		$this->order->calculate_totals( false );
+
+		if ( ! $this->is_integration_active() || 'data_mover' === sst_integration_mode() ) {
+			return;
+		}
+
+		$packages = $this->get_packages();
+		$country  = $this->order->get_shipping_country() ?: $this->order->get_billing_country();
+		if ( ! $packages && $country && 'US' !== $country ) {
+			return;
+		}
+
+		if ( ! $calculated || ! $this->renewal_quote_matches_order( $packages ) ) {
+			throw new RuntimeException( __( 'TaxCloud could not confirm the tax for this renewal. Recalculate the order tax and verify the total before retrying payment.', 'simple-sales-tax' ) );
+		}
+	}
+
+	/** Check every saved quote line, including valid zero amounts, against the payable tax. */
+	private function renewal_quote_matches_order( $packages ) {
+		if ( ! $this->has_capturable_packages( $packages ) ) {
+			return false;
+		}
+
+		$quoted = 0.0;
+		foreach ( $packages as $package ) {
+			$response = $package['response'] ?? null;
+			$amounts  = is_array( $response ) ? ( $response[ $package['cart_id'] ] ?? null ) : null;
+			if ( ! is_array( $amounts ) || empty( $package['cart_items'] ) || ! is_array( $package['cart_items'] ) || count( $amounts ) !== count( $package['cart_items'] ) ) {
+				return false;
+			}
+			foreach ( $package['cart_items'] as $index => $item ) {
+				$amount = $amounts[ $item['index'] ?? $index ] ?? null;
+				if ( ! is_numeric( $amount ) || ! is_finite( (float) $amount ) ) {
+					return false;
+				}
+				$quoted += (float) $amount;
+			}
+		}
+
+		$decimals = wc_get_price_decimals();
+		return round( $quoted, $decimals ) === round( (float) $this->order->get_total_tax(), $decimals );
+	}
+
+	/**
 	 * Forward method calls to the encapsulated WC_Order instance.
 	 *
 	 * @param string $name Method name.
@@ -153,7 +205,7 @@ class SST_Order extends SST_Abstract_Cart {
 	protected function should_do_lookup( $package ) {
 		return (
 			'pending' === $this->get_taxcloud_status() &&
-			0 === (int) $this->order->get_total_refunded()
+			0.0 === (float) $this->order->get_total_refunded()
 		);
 	}
 
@@ -839,21 +891,8 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		$taxcloud_status = $this->get_taxcloud_status();
-		$packages        = $this->get_packages();
-
-		if (
-			'pending' === $taxcloud_status
-			&& ! $this->has_capturable_packages( $packages )
-		) {
-			SST_Logger::order_log( __( 'No capturable packages found. Rebuilding packages before capture.', 'simple-sales-tax' ), $order->get_id() );
-			$packages = $this->do_lookup();
-		}
-
-		// Handle error cases.
 		if ( 'captured' === $taxcloud_status ) {
-			// Logging
 			SST_Logger::order_log( __( 'Order already captured.', 'simple-sales-tax' ), $order->get_id() );
-
 			if ( 'completed' === SST_Settings::get_capture_trigger() ) {
 				$this->handle_error(
 					sprintf(
@@ -863,25 +902,35 @@ class SST_Order extends SST_Abstract_Cart {
 					)
 				);
 			}
-
 			return false;
-		} else {
-			if ( 'refunded' === $taxcloud_status ) {
-				// Logging
-				SST_Logger::order_log( __( 'Order already refunded.', 'simple-sales-tax' ), $order->get_id() );
-
-				$this->handle_error(
-					sprintf(
-						/* translators: WooCommerce order ID */
-						__( 'Failed to capture order %d: order was refunded.', 'simple-sales-tax' ),
-						$order->get_id()
-					)
-				);
-
-				return false;
-			}
 		}
-		
+
+		// A refund created before capture has no corresponding TaxCloud return.
+		// Its original lookup still represents the full sale.
+		if ( in_array( $taxcloud_status, array( 'refunded', 'partially_refunded' ), true ) || $order->get_refunds() ) {
+			$message = sprintf(
+				/* translators: WooCommerce order ID */
+				__( 'Failed to capture order %d: order was refunded. Review any remaining sale in TaxCloud.', 'simple-sales-tax' ),
+				$order->get_id()
+			);
+			SST_Logger::order_log( $message, $order->get_id() );
+			$this->handle_error( $message );
+			return false;
+		}
+
+		$packages = $this->get_packages();
+		if ( function_exists( 'wcs_order_contains_renewal' ) && wcs_order_contains_renewal( $order ) && ! $this->renewal_quote_matches_order( $packages ) ) {
+			$message = __( 'TaxCloud capture skipped because the saved renewal quote is missing, incomplete, or differs from the WooCommerce tax. Reconcile this order before reporting it.', 'simple-sales-tax' );
+			$order->add_order_note( $message );
+			$this->handle_error( $message );
+			return false;
+		}
+
+		if ( 'pending' === $taxcloud_status && ! $this->has_capturable_packages( $packages ) ) {
+			SST_Logger::order_log( __( 'No capturable packages found. Rebuilding packages before capture.', 'simple-sales-tax' ), $order->get_id() );
+			$packages = $this->do_lookup();
+		}
+
 		// Logging
 		SST_Logger::order_log( __( 'Capturing order packages:', 'simple-sales-tax' ), $order->get_id(), $packages );
 
@@ -1040,16 +1089,14 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		if ( ! in_array( $this->get_taxcloud_status(), array( 'captured', 'partially_refunded' ), true ) ) {
-			// Logging
-			SST_Logger::order_log( __( 'Order must be captured first.', 'simple-sales-tax' ), $order->get_id() );
-
-			$this->handle_error(
-				sprintf(
-					/* translators: WooCommerce order ID */
-					__( "Can't refund order %d: order must be completed first.", 'simple-sales-tax' ),
-					$order->get_id()
-				)
+			$message = sprintf(
+				/* translators: WooCommerce order ID */
+				__( 'Could not sync the refund for order %d: the order has not been captured in TaxCloud. Review the sale and refund together before reporting any remaining amount.', 'simple-sales-tax' ),
+				$order->get_id()
 			);
+			SST_Logger::order_log( $message, $order->get_id() );
+			$order->add_order_note( $message );
+			$this->handle_error( $message );
 
 			return false;
 		}

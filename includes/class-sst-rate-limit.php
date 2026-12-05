@@ -74,8 +74,8 @@ class SST_Rate_Limit {
 	 * @return bool
 	 */
 	public function is_exempt() {
-		// Background jobs (cron) should always bypass the limit.
-		if ( defined( 'DOING_CRON' ) && DOING_CRON ) {
+		// Action Scheduler can dispatch subscription payments outside WP-Cron.
+		if ( ( defined( 'DOING_CRON' ) && DOING_CRON ) || doing_action( 'woocommerce_scheduled_subscription_payment' ) ) {
 			return true;
 		}
 

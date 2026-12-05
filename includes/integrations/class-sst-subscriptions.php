@@ -31,8 +31,8 @@ class SST_Subscriptions {
 		add_filter( 'wc_subscriptions_subscription_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_renewal_order_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_resubscribe_order_data', array( $this, 'exclude_address_verification_meta' ) );
-		add_filter( 'wcs_renewal_order_created', array( $this, 'recalc_taxes_for_renewal' ), 1, 2 );
-		add_filter( 'wootax_save_packages_for_capture', array( $this, 'should_save_packages_for_capture' ) );
+		add_filter( 'wcs_renewal_order_created', array( $this, 'recalc_taxes_for_renewal' ), 100, 2 );
+		add_filter( 'wootax_save_packages_for_capture', array( $this, 'should_save_packages_for_capture' ), 10, 2 );
 		add_filter( 'woocommerce_subscriptions_calculated_total', array( $this, 'filter_calculated_total' ) );
 	}
 
@@ -86,28 +86,18 @@ class SST_Subscriptions {
 	public function recalc_taxes_for_renewal( $renewal_order, $subscription ) {
 		$order = new SST_Order( $renewal_order, true );
 
-		/* Reset packages to force recalc */
-		$order->set_packages( array() );
-
 		/* Reset status to ensure Lookup isn't blocked */
 		$order->update_meta( 'status', 'pending' );
 
-		/* Recalc taxes */
 		try {
-			$order->calculate_taxes();
-			$order->calculate_totals( false );
+			$order->calculate_renewal_totals();
 		} catch ( Throwable $ex ) {
-			$order->add_order_note(
-				sprintf(
-					/* translators: 1 - Renewal order ID, 2 - Error message */
-					__( 'Failed to calculate sales tax for renewal order %1$d: %2$s.', 'simple-sales-tax' ),
-					$order->get_id(),
-					$ex->getMessage()
-				)
-			);
-
-			// Logging.
+			$renewal_order->update_status( 'on-hold', $ex->getMessage() );
 			SST_Logger::order_log( __( 'Failed to calculate sales tax for renewal order.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
+			// Stop scheduled payment dispatch, including WCS's auto-completion of zero totals.
+			if ( doing_action( 'woocommerce_scheduled_subscription_payment' ) ) {
+				throw $ex;
+			}
 		}
 
 		return $renewal_order;
@@ -322,8 +312,8 @@ class SST_Subscriptions {
 	 *
 	 * @return bool
 	 */
-	public function should_save_packages_for_capture() {
-		return 'none' === WC_Subscriptions_Cart::get_calculation_type();
+	public function should_save_packages_for_capture( $save = true, $cart = null ) {
+		return $save && ( $cart instanceof SST_Order || 'none' === WC_Subscriptions_Cart::get_calculation_type() );
 	}
 
 	/**

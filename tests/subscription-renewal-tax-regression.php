@@ -30,6 +30,7 @@ function apply_filters( $hook, $value, ...$args ) {
 function __( $message ) { return $message; }
 function add_action() {}
 function did_action() { return 0; }
+function doing_action( $hook ) { return ! empty( $GLOBALS['scheduled_payment'] ) && 'woocommerce_scheduled_subscription_payment' === $hook; }
 function is_wp_error( $value ) { return $value instanceof WP_Error; }
 function wp_json_encode( $value ) { return json_encode( $value ); }
 function sst_get_api_version() { return 'v1'; }
@@ -66,7 +67,10 @@ class SST_Rate_Limit {
 class SST_Product { public static function get_tic() { return 0; } }
 class SST_Shipping { public static function is_local_delivery() { return false; } }
 class WC_Cache_Helper { public static function get_transient_version() { return 'fixture'; } }
-class WC_Subscriptions_Cart { public static function get_calculation_type() { return 'none'; } }
+class WC_Subscriptions_Cart {
+	public static $calculation_type = 'none';
+	public static function get_calculation_type() { return self::$calculation_type; }
+}
 class WC_Subscriptions_Product { public static function needs_one_time_shipping() { return false; } }
 
 class Renewal_Test_Lookup {
@@ -117,6 +121,10 @@ class WC_Order {
 	public $cart_taxes = array();
 	public $shipping_taxes = array();
 	public $total;
+	public $status = 'pending';
+	public function get_total_tax() { return array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes ); }
+	public function get_shipping_country() { return 'US'; }
+	public function update_status( $status, $note ) { $this->status = $status; $this->add_order_note( $note ); }
 
 	public function __construct() {
 		$this->items = array(
@@ -220,10 +228,11 @@ function renewal_fixture( $subscription, $responses, $options = array(), $split 
 	return $order;
 }
 
-function run_renewal( $order, $subscription, $calls, $label ) {
+function run_renewal( $order, $subscription, $calls, $label, $held = false ) {
 	$renewal = apply_filters( 'wcs_renewal_order_created', $order, $subscription );
 	renewal_expect( $order, $renewal, "$label returns the same order" );
-	renewal_expect( array(), $renewal->notes, "$label completes without a calculation exception" );
+	renewal_expect( $held ? 'on-hold' : 'pending', $renewal->status, "$label payment status" );
+	renewal_expect( $held ? 1 : 0, count( $renewal->notes ), "$label failure note count" );
 	renewal_expect( $calls, Renewal_Test_Lookup::$calls, "$label quote count" );
 }
 
@@ -245,6 +254,19 @@ renewal_expect( array( 42 => 11.0 ), $subscription->cart_taxes, 'Original subscr
 renewal_expect( array( 42 => 1.0 ), $subscription->shipping_taxes, 'Original subscription keeps its shipping tax' );
 renewal_expect( 147.0, $subscription->total, 'Original subscription keeps its gross total' );
 
+$migrated = new WC_Order();
+$migrated->items = array(
+	101 => new Renewal_Test_Item( 101, 'line_item', 100, 0 ),
+	102 => new Renewal_Test_Item( 102, 'fee', 0, 0 ),
+	103 => new Renewal_Test_Item( 103, 'shipping', 6.20, 0 ),
+);
+$migrated->update_taxes();
+$migrated->calculate_totals( false );
+$renewal = renewal_fixture( $migrated, array( array( 7.00, 0, 0.44 ) ) );
+run_renewal( $renewal, $migrated, 1, 'Legacy subscription with zero copied tax' );
+renewal_expect( 113.64, $renewal->total, 'Renewal total includes the fresh $7.44 quote before payment' );
+renewal_expect( 106.20, $migrated->total, 'Legacy subscription keeps its original total' );
+
 $renewal = renewal_fixture( $subscription, array( array( 0, '0.00', 0.0 ) ) );
 run_renewal( $renewal, $subscription, 1, 'Zero quote' );
 foreach ( $renewal->items as $item ) {
@@ -252,22 +274,29 @@ foreach ( $renewal->items as $item ) {
 }
 renewal_expect( 135.0, $renewal->total, 'Valid zero quote yields the pretax total' );
 
+WC_Subscriptions_Cart::$calculation_type = 'recurring_total';
+$renewal = renewal_fixture( $subscription, array( $quote ) );
+run_renewal( $renewal, $subscription, 1, 'Order quote in a recurring-cart request' );
+renewal_expect( 'fixture-cart', ( new SST_Order( $renewal ) )->get_packages()[0]['cart_id'], 'Renewal saves its own quote even when a recurring cart is active' );
+renewal_expect( false, apply_filters( 'wootax_save_packages_for_capture', true, null ), 'Recurring cart preview still skips capture storage' );
+WC_Subscriptions_Cart::$calculation_type = 'none';
+
 $error = new RuntimeException( 'TaxCloud fixture unavailable' );
 $renewal = renewal_fixture( $subscription, array( $quote, $error ), array(), true );
-run_renewal( $renewal, $subscription, 2, 'One successful and one failed package' );
+run_renewal( $renewal, $subscription, 2, 'One successful and one failed package', true );
 renewal_expect( array( SST_RATE_ID => 12.5, 42 => 5.0 ), $renewal->cart_taxes, 'Mixed outcomes rebuild cart tax rows' );
 renewal_expect( array( SST_RATE_ID => 1.5 ), $renewal->shipping_taxes, 'Mixed outcomes rebuild shipping tax rows' );
 renewal_expect( 204.0, $renewal->total, 'Mixed outcomes charge each package once' );
 
 $renewal = renewal_fixture( $subscription, array( array( 0 => 10.0, 1 => null ) ) );
-run_renewal( $renewal, $subscription, 1, 'Incomplete V1 quote' );
+run_renewal( $renewal, $subscription, 1, 'Incomplete V1 quote', true );
 renewal_expect( array( SST_RATE_ID => 10.0 ), $renewal->items[101]->get_taxes()['total'], 'A quoted item is still recalculated' );
 renewal_expect( 2.0, $renewal->items[102]->get_taxes()['total'][42] ?? null, 'Null amount preserves the copied fee tax' );
 renewal_expect( 1.0, $renewal->items[103]->get_taxes()['total'][42] ?? null, 'Missing amount preserves the copied shipping tax' );
 renewal_expect( 148.0, $renewal->total, 'Incomplete quote preserves the tax on unquoted items' );
 
 $renewal = renewal_fixture( $subscription, array( array( 'unavailable', INF, 'invalid' ) ) );
-run_renewal( $renewal, $subscription, 1, 'Invalid amounts in V1 quote' );
+run_renewal( $renewal, $subscription, 1, 'Invalid amounts in V1 quote', true );
 renewal_expect( 147.0, $renewal->total, 'Nonnumeric and nonfinite amounts preserve copied taxes' );
 
 foreach ( array(
@@ -278,11 +307,26 @@ foreach ( array(
 	'Unconfigured integration' => array( array(), array( 'tc_key' => '' ), 0 ),
 ) as $label => list( $responses, $options, $calls ) ) {
 	$renewal = renewal_fixture( $subscription, $responses, $options );
-	run_renewal( $renewal, $subscription, $calls, $label );
+	run_renewal( $renewal, $subscription, $calls, $label, in_array( $label, array( 'Failed quote', 'Skipped quote' ), true ) );
 	renewal_expect( 11.0, $renewal->cart_taxes[42] ?? null, "$label preserves copied cart tax" );
 	renewal_expect( 1.0, $renewal->shipping_taxes[42] ?? null, "$label preserves copied shipping tax" );
 	renewal_expect( 147.0, $renewal->total, "$label preserves gross total" );
 }
+
+// The scheduled action must stop before WCS can dispatch the gateway or auto-complete a zero total.
+$scheduled_payment = true;
+$renewal = renewal_fixture( $subscription, array( $error ) );
+try {
+	apply_filters( 'wcs_renewal_order_created', $renewal, $subscription );
+	throw new LogicException( 'Failed scheduled renewal reached payment dispatch' );
+} catch ( RuntimeException $ex ) {
+	renewal_expect( 'on-hold', $renewal->status, 'Failed scheduled renewal stays on hold' );
+}
+$scheduled_payment = false;
+Renewal_Test_Lookup::$responses = array( $quote );
+( new SST_Order( $renewal, true ) )->calculate_renewal_totals();
+renewal_expect( 149.0, $renewal->total, 'A successful recalculation repairs the existing renewal' );
+renewal_expect( 'on-hold', $renewal->status, 'Recalculating a held renewal does not take payment' );
 
 $order = renewal_fixture( $subscription, array( $quote ) );
 $order->meta['_wootax_status'] = 'pending';

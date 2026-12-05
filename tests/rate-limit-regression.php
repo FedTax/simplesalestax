@@ -47,6 +47,7 @@ namespace {
 	function is_user_logged_in() { return get_current_user_id() > 0; }
 	function get_current_user_id() { global $user_id; return $user_id; }
 	function is_admin() { return false; }
+	function doing_action( $hook ) { return $hook === ( $GLOBALS['current_action'] ?? null ); }
 	function current_user_can() { return false; }
 	function get_transient( $key ) { global $transients; return $transients[ $key ] ?? false; }
 	function set_transient( $key, $value, $expiration ) { global $transients; $transients[ $key ] = $value; }
@@ -265,5 +266,9 @@ namespace {
 			}
 		}
 	}
+	$current_action = 'woocommerce_scheduled_subscription_payment';
+	expect_same( true, ( new SST_Rate_Limit() )->is_exempt(), 'Sessionless scheduled renewals bypass the storefront quota outside WP-Cron' );
+	unset( $current_action );
+
 	echo "Rate limit regression checks passed ($assertions assertions).\n";
 }

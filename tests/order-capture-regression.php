@@ -7,6 +7,8 @@ define( 'ABSPATH', __DIR__ . '/' );
 function __( $message ) { return $message; }
 function add_filter() {}
 function do_action() {}
+function wcs_order_contains_renewal( $order ) { return $order->renewal; }
+function wc_get_price_decimals() { return 2; }
 function apply_filters( $name, $value ) { return $value; }
 function sst_unslash( $value ) { return $value; }
 function maybe_unserialize( $value ) { return 'a:' === substr( $value, 0, 2 ) ? unserialize( $value ) : $value; }
@@ -30,6 +32,12 @@ class SST_Logger {
 class WC_Order {
 	public $meta = array();
 	public $saves = 0;
+	public $refunds = array();
+	public $renewal = false;
+	public $tax = 0;
+	public function get_refunds() { return $this->refunds; }
+	public function get_total_tax() { return $this->tax; }
+	public function add_order_note( $message ) {}
 	public function get_id() { return 605; }
 	public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
 	public function update_meta_data( $key, $value ) { $this->meta[ $key ] = $value; }
@@ -122,6 +130,36 @@ $capture_api->fail = false;
 expect_same( true, $sst->do_capture(), 'Capture retry succeeds' );
 expect_same( 0, $sst->lookups, 'Retry preserves original lookup cart' );
 expect_same( 'captured', $sst->get_taxcloud_status(), 'Retry saves captured state' );
+
+// A pre-capture WooCommerce refund leaves the TaxCloud status pending.
+foreach ( array( 'full' => 100, 'shipping' => 0.5 ) as $label => $amount ) {
+	foreach ( array( $packages, array() ) as $saved ) {
+		$order = new WC_Order();
+		$order->refunds = array( (object) array( 'amount' => $amount ) );
+		$sst = new Capture_Test_Order( $order );
+		$sst->set_packages( $saved );
+		$sst->lookup_packages = $packages;
+		$before = count( $capture_api->requests );
+		expect_same( false, $sst->do_capture(), "$label refund blocks original sale" );
+		expect_same( 0, $sst->lookups, "$label refund blocks lookup" );
+		expect_same( $before, count( $capture_api->requests ), "$label refund blocks transmission" );
+		expect_same( 'pending', $sst->get_taxcloud_status(), "$label refund preserves sync status" );
+	}
+}
+
+$order = new WC_Order();
+$order->renewal = true;
+$sst = new Capture_Test_Order( $order );
+$sst->lookup_packages = $packages;
+$before = count( $capture_api->requests );
+expect_same( false, $sst->do_capture(), 'Paid renewal missing its quote cannot be captured' );
+expect_same( 0, $sst->lookups, 'No new tax quote after payment' );
+$packages[0]['response'] = array( 'test-lookup-cart' => array( 7.44 ) );
+$sst->set_packages( $packages );
+expect_same( false, $sst->do_capture(), 'Paid renewal with stale tax cannot be captured' );
+expect_same( $before, count( $capture_api->requests ), 'Neither failure transmits a capture' );
+$order->tax = 7.44;
+expect_same( true, $sst->do_capture(), 'Matching renewal captures the saved cart' );
 
 // The configured capture switch blocks lookup and transmission entirely.
 SST_Settings::$capture = 'no';
