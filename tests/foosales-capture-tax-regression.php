@@ -36,6 +36,7 @@ class WC_Order {
 	public function get_id() { return 605; }
 	public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
 	public function update_meta_data( $key, $value ) { $this->meta[ $key ] = $value; }
+	public function get_refunds() { return array(); }
 	public function get_total_tax() { return $this->tax; }
 	public function get_total() { return '109.21'; }
 	public function get_currency() { return 'USD'; }

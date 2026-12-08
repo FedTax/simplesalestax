@@ -31,8 +31,8 @@ class SST_Subscriptions {
 		add_filter( 'wc_subscriptions_subscription_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_renewal_order_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_resubscribe_order_data', array( $this, 'exclude_address_verification_meta' ) );
-		add_filter( 'wcs_renewal_order_created', array( $this, 'recalc_taxes_for_renewal' ), 1, 2 );
-		add_filter( 'wootax_save_packages_for_capture', array( $this, 'should_save_packages_for_capture' ) );
+		add_filter( 'wcs_renewal_order_created', array( $this, 'recalc_taxes_for_renewal' ), 100, 2 );
+		add_filter( 'wootax_save_packages_for_capture', array( $this, 'should_save_packages_for_capture' ), 10, 2 );
 		add_filter( 'woocommerce_subscriptions_calculated_total', array( $this, 'filter_calculated_total' ) );
 	}
 
@@ -86,31 +86,63 @@ class SST_Subscriptions {
 	public function recalc_taxes_for_renewal( $renewal_order, $subscription ) {
 		$order = new SST_Order( $renewal_order, true );
 
-		/* Reset packages to force recalc */
-		$order->set_packages( array() );
-
 		/* Reset status to ensure Lookup isn't blocked */
 		$order->update_meta( 'status', 'pending' );
 
-		/* Recalc taxes */
 		try {
-			$order->calculate_taxes();
-			$order->calculate_totals( false );
+			$order->calculate_renewal_totals();
 		} catch ( Throwable $ex ) {
-			$order->add_order_note(
-				sprintf(
-					/* translators: 1 - Renewal order ID, 2 - Error message */
-					__( 'Failed to calculate sales tax for renewal order %1$d: %2$s.', 'simple-sales-tax' ),
-					$order->get_id(),
-					$ex->getMessage()
-				)
-			);
-
-			// Logging.
 			SST_Logger::order_log( __( 'Failed to calculate sales tax for renewal order.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
+
+			// Modal early renewal dispatches payment immediately without checking order status.
+			if ( $this->is_early_renewal_modal_request( $subscription ) ) {
+				if ( method_exists( $renewal_order, 'delete' ) ) {
+					$renewal_order->delete( true );
+				}
+				if ( function_exists( 'wc_add_notice' ) ) {
+					wc_add_notice( __( 'We could not confirm the sales tax for this renewal right now. Please try again later.', 'simple-sales-tax' ), 'error' );
+				}
+				if ( function_exists( 'wp_safe_redirect' ) && function_exists( 'remove_query_arg' ) ) {
+					$redirect_url = remove_query_arg( array( 'process_early_renewal', 'subscription_id', 'wcs_nonce' ) );
+					if ( wp_safe_redirect( $redirect_url ) ) {
+						exit;
+					}
+				}
+				throw $ex;
+			}
+
+			$renewal_order->update_status( 'on-hold', $ex->getMessage() );
+			// Stop scheduled payment and WCS 9.5+ Health Check renewal dispatch,
+			// including WC_Subscriptions_Manager::process_renewal()'s auto-completion of zero totals.
+			if ( doing_action( 'woocommerce_scheduled_subscription_payment' ) || doing_action( 'wp_ajax_wcs_health_check_tool_call' ) ) {
+				throw $ex;
+			}
 		}
 
 		return $renewal_order;
+	}
+
+	/**
+	 * Whether WCS_Early_Renewal_Modal_Handler::process_early_renewal_request() is
+	 * creating this renewal order during wp_loaded.
+	 *
+	 * @param mixed $subscription Subscription being renewed.
+	 *
+	 * @return bool
+	 */
+	private function is_early_renewal_modal_request( $subscription ) {
+		// WCS_Early_Renewal_Modal_Handler verifies wcs_nonce before calling wcs_create_renewal_order().
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		if ( ! doing_action( 'wp_loaded' ) || ! isset( $_GET['process_early_renewal'], $_GET['subscription_id'], $_GET['wcs_nonce'] ) ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$requested_id = abs( (int) wp_unslash( $_GET['subscription_id'] ) );
+		return is_object( $subscription )
+			&& method_exists( $subscription, 'get_id' )
+			&& $requested_id > 0
+			&& $requested_id === (int) $subscription->get_id();
 	}
 
 	/**
@@ -322,8 +354,8 @@ class SST_Subscriptions {
 	 *
 	 * @return bool
 	 */
-	public function should_save_packages_for_capture() {
-		return 'none' === WC_Subscriptions_Cart::get_calculation_type();
+	public function should_save_packages_for_capture( $save = true, $cart = null ) {
+		return $save && ( $cart instanceof SST_Order || 'none' === WC_Subscriptions_Cart::get_calculation_type() );
 	}
 
 	/**
