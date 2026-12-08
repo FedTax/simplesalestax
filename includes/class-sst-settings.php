@@ -47,6 +47,7 @@ class SST_Settings {
 		'show_exempt'                    => 'false',
 		'company_name'                   => '',
 		'exempt_roles'                   => array( 'exempt-customer' ),
+		'excise_exempt_roles'            => array( 'excise-exempt-customer' ),
 		'restrict_exempt'                => 'no',
 		'show_zero_tax'                  => 'false',
 		'order_show_zero_tax'            => 'true',
@@ -307,6 +308,15 @@ class SST_Settings {
 				),
 				'desc_tip'    => false,
 				'disabled'    => $disable_exemption_sub_settings,
+			),
+			'excise_exempt_roles'         => array(
+				'title'       => __( 'Excise Exempt Roles', 'simple-sales-tax' ),
+				'type'        => 'multiselect',
+				'class'       => 'wc-enhanced-select',
+				'options'     => self::get_user_roles(),
+				'default'     => self::get_default( 'excise_exempt_roles' ),
+				'description' => __( 'Customers with one of these roles are exempt from Colorado firearms and ammunition excise tax. Their sales tax is calculated as usual.', 'simple-sales-tax' ),
+				'desc_tip'    => false,
 			),
 			'restrict_exempt'             => array(
 				'title'       => __( 'Restrict to Exempt Roles', 'simple-sales-tax' ),

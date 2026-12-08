@@ -515,7 +515,32 @@ if ( 'setup' === $action ) {
     $context['coCategoryId'] = $term['term_id'];
   }
   $context['coTax'] = true;
+  $customer = get_user_by( 'id', $context['customerId'] );
+  $customer->set_role( 'customer' );
+  if ( ! empty( $input['exciseExempt'] ) ) {
+    SST_Install::add_roles();
+    $customer->add_role( 'excise-exempt-customer' );
+  }
+  if ( ! empty( $input['salesExempt'] ) ) { $customer->add_role( 'exempt-customer' ); }
+
+  $remote = get_option( 'sst_cypress_v3_remote', array( 'certificates' => array(), 'carts' => array(), 'orders' => array() ) );
+  if ( ! empty( $context['coCertificateId'] ) ) { unset( $remote['certificates'][ $context['coCertificateId'] ] ); }
+  $context['coCertificateId'] = '';
+  if ( ! empty( $input['salesExempt'] ) ) {
+    $context['coCertificateId'] = wp_generate_uuid4();
+    $remote['certificates'][ $context['coCertificateId'] ] = array(
+      'certificateId' => $context['coCertificateId'], 'customerId' => 'customer-' . $context['customerId'],
+      'customerName' => 'Cypress Police Department', 'customerBusinessType' => 'Other',
+      'reason' => 'StateOrLocalGovernment', 'reasonDescription' => 'Police department',
+      'singlePurchase' => false, 'disabledAt' => null, 'createdDate' => gmdate( 'c' ),
+      'states' => array( array( 'abbreviation' => 'CO' ) ),
+      'address' => array( 'line1' => '100 Cypress St', 'city' => 'Denver', 'state' => 'CO', 'zip' => '80202', 'countryCode' => 'US' ),
+    );
+  }
+  update_option( 'sst_cypress_v3_remote', $remote, false );
   update_option( 'sst_cypress_v3_context', $context, false );
+  SST_Certificates::delete_certificates( $context['customerId'] );
+  ( new WC_Session_Handler() )->delete_session( $context['customerId'] );
   update_term_meta( $context['coCategoryId'], 'tic', $category_tic );
   $product = wc_get_product( $context['productId'] );
   $product->set_category_ids( array( $context['coCategoryId'] ) );
@@ -529,7 +554,17 @@ if ( 'setup' === $action ) {
   foreach ( array( 'billing_', 'shipping_' ) as $prefix ) {
     foreach ( $address as $key => $value ) { update_user_meta( $context['customerId'], $prefix . $key, $value ); }
   }
-  $result = array( 'categoryId' => $context['coCategoryId'], 'address' => $address );
+  $result = array( 'categoryId' => $context['coCategoryId'], 'address' => $address, 'certificateId' => $context['coCertificateId'] );
+} elseif ( 'coTaxReset' === $action ) {
+  if ( 'fixture' !== $context['mode'] || empty( $context['coTax'] ) ) { throw new Exception( 'No Colorado fixture scenario.' ); }
+  $remote = get_option( 'sst_cypress_v3_remote', array() );
+  unset( $remote['certificates'][ $context['coCertificateId'] ] );
+  update_option( 'sst_cypress_v3_remote', $remote, false );
+  unset( $context['coTax'], $context['coCertificateId'] );
+  update_option( 'sst_cypress_v3_context', $context, false );
+  ( new WP_User( $context['customerId'] ) )->set_role( 'customer' );
+  SST_Certificates::delete_certificates( $context['customerId'] );
+  $result = true;
 } elseif ( 'coTaxState' === $action ) {
   if ( empty( $context['coCategoryId'] ) ) { throw new Exception( 'No Colorado fixture category.' ); }
   $result = array( 'categoryTic' => get_term_meta( $context['coCategoryId'], 'tic', true ),
@@ -543,11 +578,15 @@ if ( 'setup' === $action ) {
   delete_transient( 'sst_verified_addresses' );
   SST_Certificates::delete_certificates( $context['customerId'] );
   $result = true;
-} elseif ( 'order' === $action ) {
+} elseif ( 'order' === $action || 'coTaxCapture' === $action ) {
   $order = wc_get_order( $input['id'] );
   $guest_order = $order && 'fixture' === $context['mode'] && ( ! empty( $context['checkoutExemption'] ) || ! empty( $context['rateLimit'] ) )
     && 0 === (int) $order->get_customer_id() && $order->get_billing_email() === $context['username'] . '-guest@example.test';
   if ( ! $order || ( (int) $order->get_customer_id() !== (int) $context['customerId'] && ! $guest_order ) ) { throw new Exception( 'This is not an order belonging to the test customer.' ); }
+  if ( 'coTaxCapture' === $action ) {
+    if ( 'fixture' !== $context['mode'] || empty( $context['coTax'] ) || $guest_order ) { throw new Exception( 'Capture requires a Colorado fixture customer order.' ); }
+    $order->update_status( 'completed' );
+  }
   $result = array( 'id' => $order->get_id(), 'customerId' => (int) $order->get_customer_id(), 'status' => $order->get_status(), 'tax' => (float) $order->get_total_tax(),
     'total' => (float) $order->get_total(), 'taxcloudStatus' => $order->get_meta( '_wootax_status' ),
     'refunded' => (float) $order->get_total_refunded(), 'remainingRefund' => (float) $order->get_remaining_refund_amount(),
@@ -631,7 +670,11 @@ if ( 'setup' === $action ) {
   foreach ( $context['productBundles'] ?? array() as $id ) { wp_trash_post( $id ); }
   if ( ! empty( $context['adminExemptionProductId'] ) ) { wp_trash_post( $context['adminExemptionProductId'] ); }
   if ( ! empty( $context['addressProductId'] ) ) { wp_trash_post( $context['addressProductId'] ); }
-  if ( ! empty( $context['coCategoryId'] ) ) { wp_delete_term( $context['coCategoryId'], 'product_cat' ); }
+  if ( ! empty( $context['coCategoryId'] ) ) {
+    wp_delete_term( $context['coCategoryId'], 'product_cat' );
+    ( new WP_User( $context['customerId'] ) )->set_role( 'customer' );
+    SST_Certificates::delete_certificates( $context['customerId'] );
+  }
   if ( ! empty( $context['certificateAccess'] ) ) {
     ( new WP_User( $context['certificateAccess']['managerUserId'] ) )->set_role( 'customer' );
     if ( ! empty( $context['certificateAccess']['orderSaveId'] ) ) {

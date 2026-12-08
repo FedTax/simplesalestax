@@ -68,6 +68,8 @@ class SST_Install {
 	 */
 	public static function init() {
 		add_action( 'init', array( __CLASS__, 'init_background_updater' ), 5 );
+		// Make new roles available in Users and settings after an upgrade, before WC_Integrations loads form fields.
+		add_action( 'before_woocommerce_init', array( __CLASS__, 'add_roles' ) );
 		add_action( 'admin_init', array( __CLASS__, 'check_version' ), 5 );
 		add_action( 'admin_init', array( __CLASS__, 'trigger_update' ) );
 		add_action( 'admin_init', array( __CLASS__, 'trigger_rate_removal' ) );
@@ -261,15 +263,26 @@ class SST_Install {
 	 * Add custom user roles.
 	 */
 	public static function add_roles() {
-		add_role(
-			'exempt-customer',
-			__( 'Exempt Customer', 'simple-sales-tax' ),
-			array(
-				'read'         => true,
-				'edit_posts'   => false,
-				'delete_posts' => false,
-			)
+		$capabilities = array(
+			'read'         => true,
+			'edit_posts'   => false,
+			'delete_posts' => false,
 		);
+
+		if ( ! get_role( 'exempt-customer' ) ) {
+			add_role(
+				'exempt-customer',
+				__( 'Exempt Customer', 'simple-sales-tax' ),
+				$capabilities
+			);
+		}
+		if ( ! get_role( 'excise-exempt-customer' ) ) {
+			add_role(
+				'excise-exempt-customer',
+				__( 'Excise Exempt Customer', 'simple-sales-tax' ),
+				$capabilities
+			);
+		}
 	}
 
 	/**
