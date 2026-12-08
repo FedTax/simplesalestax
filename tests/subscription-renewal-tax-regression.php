@@ -381,6 +381,20 @@ foreach ( array(
 	run_renewal( $order, $subscription, 0, $label, $held );
 }
 
+// WCS 9.5+ Health Check calls WC_Subscriptions_Manager::process_renewal() directly
+// under wp_ajax_wcs_health_check_tool_call inside a try/catch; rethrowing stops
+// zero-total auto-completion and surfaces failure instead of marking resolved.
+$GLOBALS['current_actions']['wp_ajax_wcs_health_check_tool_call'] = true;
+$renewal = renewal_fixture( $subscription, array( $error ) );
+try {
+	apply_filters( 'wcs_renewal_order_created', $renewal, $subscription );
+	throw new LogicException( 'Failed Health Check renewal reached process_renewal completion' );
+} catch ( RuntimeException $ex ) {
+	renewal_expect( 'on-hold', $renewal->status, 'Failed Health Check renewal stays on hold' );
+	renewal_expect( false, $renewal->deleted, 'Failed Health Check renewal keeps the held order for review' );
+}
+unset( $GLOBALS['current_actions']['wp_ajax_wcs_health_check_tool_call'] );
+
 // Modal early renewal calls trigger_gateway_renewal_payment_hook() right after
 // wcs_create_renewal_order(); discard the uncharged order and abort before payment.
 $GLOBALS['current_actions']['wp_loaded'] = true;

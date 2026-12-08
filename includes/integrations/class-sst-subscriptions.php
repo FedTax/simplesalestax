@@ -112,8 +112,9 @@ class SST_Subscriptions {
 			}
 
 			$renewal_order->update_status( 'on-hold', $ex->getMessage() );
-			// Stop scheduled payment dispatch, including WCS's auto-completion of zero totals.
-			if ( doing_action( 'woocommerce_scheduled_subscription_payment' ) ) {
+			// Stop scheduled payment and WCS 9.5+ Health Check renewal dispatch,
+			// including WC_Subscriptions_Manager::process_renewal()'s auto-completion of zero totals.
+			if ( doing_action( 'woocommerce_scheduled_subscription_payment' ) || doing_action( 'wp_ajax_wcs_health_check_tool_call' ) ) {
 				throw $ex;
 			}
 		}
