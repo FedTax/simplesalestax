@@ -9,6 +9,8 @@ function add_filter() {}
 function do_action() {}
 function wcs_order_contains_renewal( $order ) { return $order->renewal; }
 function wc_get_price_decimals() { return 2; }
+function get_option( $name, $default = false ) { return $GLOBALS['wp_options'][ $name ] ?? $default; }
+function wc_round_tax_total( $value, $precision = null ) { return round( (float) $value, is_null( $precision ) ? wc_get_price_decimals() : (int) $precision ); }
 function apply_filters( $name, $value ) { return $value; }
 function sst_unslash( $value ) { return $value; }
 function maybe_unserialize( $value ) { return 'a:' === substr( $value, 0, 2 ) ? unserialize( $value ) : $value; }
@@ -160,6 +162,35 @@ expect_same( false, $sst->do_capture(), 'Paid renewal with stale tax cannot be c
 expect_same( $before, count( $capture_api->requests ), 'Neither failure transmits a capture' );
 $order->tax = 7.44;
 expect_same( true, $sst->do_capture(), 'Matching renewal captures the saved cart' );
+
+// Multi-line V3 quotes with sub-cent line taxes match WooCommerce's per-line rounding.
+$v3_packages = array( array(
+	'customer_id' => 0,
+	'cart_id'     => 'test-v3-subcent-cart',
+	'cart_items'  => array(
+		array( 'index' => 0, 'type' => 'line_item', 'id' => 501, 'tic' => 0, 'price' => 10, 'qty' => 1 ),
+		array( 'index' => 1, 'type' => 'line_item', 'id' => 502, 'tic' => 0, 'price' => 10, 'qty' => 1 ),
+		array( 'index' => 2, 'type' => 'line_item', 'id' => 503, 'tic' => 0, 'price' => 10, 'qty' => 1 ),
+	),
+	'response'    => array( 'test-v3-subcent-cart' => array( 0.825, 0.825, 0.825 ) ),
+) );
+$order = new WC_Order();
+$order->renewal = true;
+$order->tax = 2.48;
+$sst = new Capture_Test_Order( $order );
+$sst->set_packages( $v3_packages );
+expect_same( false, $sst->do_capture(), 'Per-line rounding rejects mismatched raw-summed renewal tax' );
+$order->tax = 2.49;
+expect_same( true, $sst->do_capture(), 'Per-line rounding captures matching sub-cent renewal quote' );
+
+$GLOBALS['wp_options']['woocommerce_tax_round_at_subtotal'] = 'yes';
+$order = new WC_Order();
+$order->renewal = true;
+$order->tax = 2.48;
+$sst = new Capture_Test_Order( $order );
+$sst->set_packages( $v3_packages );
+expect_same( true, $sst->do_capture(), 'Subtotal rounding captures matching subtotal-rounded renewal quote' );
+unset( $GLOBALS['wp_options']['woocommerce_tax_round_at_subtotal'] );
 
 // The configured capture switch blocks lookup and transmission entirely.
 SST_Settings::$capture = 'no';

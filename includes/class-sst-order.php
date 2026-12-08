@@ -126,8 +126,9 @@ class SST_Order extends SST_Abstract_Cart {
 	}
 
 	/**
-	 * Calculate the total a renewal gateway will charge. International renewals
-	 * outside TaxCloud's coverage and Data Import keep WooCommerce's own taxes.
+	 * Calculate the total a renewal gateway will charge. Renewals outside
+	 * TaxCloud's US coverage (international or no country) and Data Import
+	 * keep WooCommerce's own taxes.
 	 *
 	 * @throws RuntimeException When an applicable real-time quote is incomplete.
 	 */
@@ -142,12 +143,12 @@ class SST_Order extends SST_Abstract_Cart {
 
 		$packages = $this->get_packages();
 		$country  = $this->order->get_shipping_country() ?: $this->order->get_billing_country();
-		if ( ! $packages && $country && 'US' !== $country ) {
+		if ( ! $packages && 'US' !== $country ) {
 			return;
 		}
 
 		if ( ! $calculated || ! $this->renewal_quote_matches_order( $packages ) ) {
-			throw new RuntimeException( __( 'TaxCloud could not confirm the tax for this renewal. Recalculate the order tax and verify the total before retrying payment.', 'simple-sales-tax' ) );
+			throw new RuntimeException( __( 'TaxCloud could not confirm the tax for this renewal. Recalculate the order tax and verify the total before retrying payment.', 'simple-sales-tax' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
 		}
 	}
 
@@ -157,7 +158,9 @@ class SST_Order extends SST_Abstract_Cart {
 			return false;
 		}
 
-		$quoted = 0.0;
+		$decimals          = wc_get_price_decimals();
+		$round_at_subtotal = function_exists( 'get_option' ) && 'yes' === get_option( 'woocommerce_tax_round_at_subtotal' );
+		$quoted            = 0.0;
 		foreach ( $packages as $package ) {
 			$response = $package['response'] ?? null;
 			$amounts  = is_array( $response ) ? ( $response[ $package['cart_id'] ] ?? null ) : null;
@@ -169,12 +172,18 @@ class SST_Order extends SST_Abstract_Cart {
 				if ( ! is_numeric( $amount ) || ! is_finite( (float) $amount ) ) {
 					return false;
 				}
-				$quoted += (float) $amount;
+				$line_tax = (float) $amount;
+				if ( ! $round_at_subtotal ) {
+					$line_tax = function_exists( 'wc_round_tax_total' )
+						? (float) wc_round_tax_total( $line_tax )
+						: round( $line_tax, $decimals );
+				}
+				$quoted += $line_tax;
 			}
 		}
 
-		$decimals = wc_get_price_decimals();
-		return round( $quoted, $decimals ) === round( (float) $this->order->get_total_tax(), $decimals );
+		$precision = function_exists( 'wc_get_rounding_precision' ) ? wc_get_rounding_precision() : max( $decimals + 2, 6 );
+		return round( round( $quoted, $precision ), $decimals ) === round( (float) $this->order->get_total_tax(), $decimals );
 	}
 
 	/**

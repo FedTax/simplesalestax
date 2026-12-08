@@ -30,12 +30,23 @@ function apply_filters( $hook, $value, ...$args ) {
 function __( $message ) { return $message; }
 function add_action() {}
 function did_action() { return 0; }
-function doing_action( $hook ) { return ! empty( $GLOBALS['scheduled_payment'] ) && 'woocommerce_scheduled_subscription_payment' === $hook; }
+function doing_action( $hook ) {
+	if ( ! empty( $GLOBALS['scheduled_payment'] ) && 'woocommerce_scheduled_subscription_payment' === $hook ) {
+		return true;
+	}
+	return ! empty( $GLOBALS['current_actions'][ $hook ] );
+}
+function get_option( $name, $default = false ) { return $GLOBALS['wp_options'][ $name ] ?? $default; }
+function wp_unslash( $value ) { return $value; }
+function wc_add_notice( $message, $type = 'success' ) { $GLOBALS['wc_notices'][] = array( $type, $message ); }
+function remove_query_arg( $keys ) { return '/my-account/view-subscription/435569/'; }
+function wp_safe_redirect( $location ) { $GLOBALS['redirected_to'] = $location; return false; }
 function is_wp_error( $value ) { return $value instanceof WP_Error; }
 function wp_json_encode( $value ) { return json_encode( $value ); }
 function sst_get_api_version() { return 'v1'; }
 function sst_integration_mode() { return SST_Settings::get( 'data_mover' ) ? 'data_mover' : 'realtime'; }
 function wc_get_price_decimals() { return 2; }
+function wc_round_tax_total( $value, $precision = null ) { return round( (float) $value, is_null( $precision ) ? wc_get_price_decimals() : (int) $precision ); }
 function sst_get_shipping_tic() { return 11010; }
 function sst_format_order_items() { return array(); }
 function wcs_order_contains_renewal() { return true; }
@@ -122,9 +133,14 @@ class WC_Order {
 	public $shipping_taxes = array();
 	public $total;
 	public $status = 'pending';
-	public function get_total_tax() { return array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes ); }
-	public function get_shipping_country() { return 'US'; }
+	public $deleted = false;
+	public $shipping_country = 'US';
+	public $billing_country = '';
+	public function get_total_tax() { return round( array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes ), wc_get_price_decimals() ); }
+	public function get_shipping_country() { return $this->shipping_country; }
+	public function get_billing_country() { return $this->billing_country; }
 	public function update_status( $status, $note ) { $this->status = $status; $this->add_order_note( $note ); }
+	public function delete( $force_delete = false ) { $this->deleted = (bool) $force_delete; return true; }
 
 	public function __construct() {
 		$this->items = array(
@@ -157,13 +173,16 @@ class WC_Order {
 		} );
 	}
 
-	// Model WooCommerce's rate rows separately from the taxes stored on each item.
+	// Model WooCommerce's rate rows separately from the taxes stored on each item,
+	// including per-line tax rounding unless round-at-subtotal is enabled.
 	public function update_taxes() {
 		$this->cart_taxes = $this->shipping_taxes = array();
+		$round_at_subtotal = 'yes' === get_option( 'woocommerce_tax_round_at_subtotal' );
 		foreach ( $this->items as $item ) {
 			$totals = 'shipping' === $item->type ? 'shipping_taxes' : 'cart_taxes';
 			foreach ( $item->get_taxes()['total'] as $rate => $tax ) {
-				$this->{$totals}[ $rate ] = ( $this->{$totals}[ $rate ] ?? 0.0 ) + $tax;
+				$tax_amount = $round_at_subtotal ? (float) $tax : wc_round_tax_total( $tax );
+				$this->{$totals}[ $rate ] = ( $this->{$totals}[ $rate ] ?? 0.0 ) + $tax_amount;
 			}
 		}
 	}
@@ -172,10 +191,11 @@ class WC_Order {
 		if ( $and_taxes ) {
 			throw new RuntimeException( 'The renewal must use the taxes already on its items.' );
 		}
-		$this->total = array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes );
+		$this->total = $this->get_total_tax();
 		foreach ( $this->items as $item ) {
 			$this->total += $item->total;
 		}
+		$this->total = round( $this->total, wc_get_price_decimals() );
 	}
 }
 
@@ -327,6 +347,77 @@ Renewal_Test_Lookup::$responses = array( $quote );
 ( new SST_Order( $renewal, true ) )->calculate_renewal_totals();
 renewal_expect( 149.0, $renewal->total, 'A successful recalculation repairs the existing renewal' );
 renewal_expect( 'on-hold', $renewal->status, 'Recalculating a held renewal does not take payment' );
+
+// V3 returns unrounded sub-cent line tax amounts while WooCommerce rounds each line
+// by default (and at subtotal only when woocommerce_tax_round_at_subtotal is yes).
+$subcent_quote = array( 0.825, 0.825, 0.825 );
+$renewal = renewal_fixture( $subscription, array( $subcent_quote ) );
+run_renewal( $renewal, $subscription, 1, 'Sub-cent V3 quote with per-line rounding' );
+renewal_expect( 2.49, $renewal->get_total_tax(), 'WooCommerce per-line rounding yields 3 x 0.83' );
+renewal_expect( 137.49, $renewal->total, 'Sub-cent per-line renewal total matches rounded tax' );
+
+$v3_fixture_quote = array( array( 2.03125, 2.03125, 2.03125 ), array( 2.03125 ) );
+$renewal = renewal_fixture( $subscription, $v3_fixture_quote, array(), true );
+run_renewal( $renewal, $subscription, 2, 'Sub-cent V3 fixture quote rounding down per line' );
+renewal_expect( 8.12, $renewal->get_total_tax(), 'WooCommerce per-line rounding yields 4 x 2.03' );
+
+$GLOBALS['wp_options']['woocommerce_tax_round_at_subtotal'] = 'yes';
+$renewal = renewal_fixture( $subscription, array( $subcent_quote ) );
+run_renewal( $renewal, $subscription, 1, 'Sub-cent V3 quote with subtotal rounding' );
+renewal_expect( 2.48, $renewal->get_total_tax(), 'Subtotal rounding yields round(2.475, 2)' );
+renewal_expect( 137.48, $renewal->total, 'Sub-cent subtotal-rounded renewal total matches' );
+unset( $GLOBALS['wp_options']['woocommerce_tax_round_at_subtotal'] );
+
+// International and no-country renewals outside TaxCloud's US coverage keep WooCommerce's own taxes.
+foreach ( array(
+	'International renewal' => array( 'CA', 'CA', false ),
+	'No-country renewal'    => array( '', '', false ),
+	'US billing with missing packages' => array( '', 'US', true ),
+) as $label => list( $shipping_country, $billing_country, $held ) ) {
+	$order = renewal_fixture( $subscription, array() );
+	$order->packages = array();
+	$order->shipping_country = $shipping_country;
+	$order->billing_country = $billing_country;
+	run_renewal( $order, $subscription, 0, $label, $held );
+}
+
+// Modal early renewal calls trigger_gateway_renewal_payment_hook() right after
+// wcs_create_renewal_order(); discard the uncharged order and abort before payment.
+$GLOBALS['current_actions']['wp_loaded'] = true;
+$_GET['process_early_renewal'] = '1';
+$_GET['subscription_id'] = (string) $subscription->get_id();
+$_GET['wcs_nonce'] = 'fixture-nonce';
+
+$GLOBALS['wc_notices'] = array();
+$GLOBALS['redirected_to'] = null;
+$renewal = renewal_fixture( $subscription, array( $quote ) );
+run_renewal( $renewal, $subscription, 1, 'Successful modal early renewal proceeds normally' );
+renewal_expect( false, $renewal->deleted, 'Successful modal early renewal keeps the order' );
+renewal_expect( null, $GLOBALS['redirected_to'], 'Successful modal early renewal does not redirect early' );
+
+$GLOBALS['wc_notices'] = array();
+$GLOBALS['redirected_to'] = null;
+$renewal = renewal_fixture( $subscription, array( $error ) );
+try {
+	apply_filters( 'wcs_renewal_order_created', $renewal, $subscription );
+	throw new LogicException( 'Failed modal early renewal reached gateway payment' );
+} catch ( RuntimeException $ex ) {
+	renewal_expect( true, $renewal->deleted, 'Failed modal early renewal deletes the uncharged order' );
+	renewal_expect( 'pending', $renewal->status, 'Failed modal early renewal avoids on-hold status email' );
+	renewal_expect( 1, count( $GLOBALS['wc_notices'] ), 'Failed modal early renewal records a customer notice' );
+	renewal_expect( 'error', $GLOBALS['wc_notices'][0][0], 'Failed modal early renewal notice is an error' );
+	renewal_expect( '/my-account/view-subscription/435569/', $GLOBALS['redirected_to'], 'Failed modal early renewal redirects back to subscription' );
+}
+
+// A different subscription ID in the query string must not trigger modal early-renewal deletion.
+$_GET['subscription_id'] = '999999';
+$GLOBALS['wc_notices'] = array();
+$GLOBALS['redirected_to'] = null;
+$renewal = renewal_fixture( $subscription, array( $error ) );
+run_renewal( $renewal, $subscription, 1, 'Unrelated subscription during wp_loaded stays on hold', true );
+renewal_expect( false, $renewal->deleted, 'Unrelated subscription renewal is not deleted' );
+renewal_expect( null, $GLOBALS['redirected_to'], 'Unrelated subscription renewal does not redirect' );
+unset( $GLOBALS['current_actions']['wp_loaded'], $_GET['process_early_renewal'], $_GET['subscription_id'], $_GET['wcs_nonce'] );
 
 $order = renewal_fixture( $subscription, array( $quote ) );
 $order->meta['_wootax_status'] = 'pending';
