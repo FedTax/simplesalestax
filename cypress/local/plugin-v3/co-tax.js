@@ -23,6 +23,7 @@ module.exports = (getSite) => describe('Colorado category TIC and excise behavio
 
   before(() => { site = getSite(); });
   beforeEach(() => task('records').then((rows) => { recordOffset = rows.length; }));
+  after(() => task('coTaxReset'));
 
   const scenarios = [
     { name: 'reproduces inherited 99990: full-price sales tax and no excise fee',
@@ -37,12 +38,17 @@ module.exports = (getSite) => describe('Colorado category TIC and excise behavio
       categoryTic: '90505', productTic: '', state: 'CO', quantity: 2, tax: 15, excise: 13 },
     { name: 'does not add Colorado excise to a Minnesota firearms order',
       categoryTic: '90505', productTic: '', state: 'MN', quantity: 1, tax: 10, excise: 0 },
+    { name: 'charges sales tax and skips Colorado excise for an excise-exempt customer',
+      categoryTic: '90506', productTic: '', state: 'CO', quantity: 1, tax: 7.5, excise: 0, exciseExempt: true },
+    { name: 'charges neither tax when a customer has both roles and a Colorado sales tax certificate',
+      categoryTic: '90505', productTic: '', state: 'CO', quantity: 1, tax: 0, excise: 0, exciseExempt: true, salesExempt: true },
   ];
 
   scenarios.forEach((scenario) => {
     it(scenario.name, () => {
       task('coTax', { categoryTic: scenario.saveCategory ? '' : scenario.categoryTic,
-        productTic: scenario.productTic, state: scenario.state }).then((fixture) => {
+        productTic: scenario.productTic, state: scenario.state,
+        exciseExempt: scenario.exciseExempt, salesExempt: scenario.salesExempt }).then((fixture) => {
         if (scenario.saveCategory) {
           login(true);
           cy.visit(`/wp-admin/term.php?taxonomy=product_cat&tag_ID=${fixture.categoryId}&post_type=product`);
@@ -98,7 +104,11 @@ module.exports = (getSite) => describe('Colorado category TIC and excise behavio
           expect(quote.credentialsMatched).to.equal(true);
           const cart = quote.request.items[0];
           expect(cart.destination.state).to.equal(scenario.state);
-          expect(cart).not.to.have.property('exemption');
+          if (fixture.certificateId) {
+            expect(cart.exemption.exemptionId).to.equal(fixture.certificateId);
+          } else {
+            expect(cart).not.to.have.property('exemption');
+          }
           const product = cart.lineItems.find((item) => item.itemId === String(site.productId));
           expect(product.tic).to.equal(Number(scenario.productTic || scenario.categoryTic));
           expect(product.price * product.quantity).to.equal(100 * scenario.quantity);
@@ -126,8 +136,26 @@ module.exports = (getSite) => describe('Colorado category TIC and excise behavio
               ? [{ name: 'CO EXCISE TAX', total: scenario.excise, tax: 0 }] : []);
             expect(order.packages).not.to.be.empty;
             order.packages.forEach((pack) => expect(pack.api_version).to.equal('v3'));
+            if (scenario.exciseExempt) {
+              expect(order.certificate).to.equal(fixture.certificateId);
+              expect(order.singlePurchaseCertificate).to.be.null;
+            }
             cy.log(`Order ${id}: sales tax $${order.tax}, excise $${scenario.excise}, total $${order.total}`);
           });
+          if (scenario.exciseExempt) {
+            task('coTaxCapture', { id }).its('taxcloudStatus').should('equal', 'captured');
+            task('records').then((rows) => {
+              const captures = rows.slice(recordOffset).filter((row) => row.method === 'POST' && /\/carts\/orders$/.test(row.path));
+              expect(captures).to.have.length(1);
+              const [capture] = captures;
+              expect(capture.status).to.equal(201);
+              const tics = capture.response.lineItems.map((item) => item.tic);
+              expect(tics).to.include(Number(scenario.categoryTic));
+              expect(tics).not.to.include(99990);
+              const createdCertificates = rows.slice(recordOffset).filter((row) => row.method === 'POST' && /\/exemption-certificates$/.test(row.path));
+              expect(createdCertificates).to.be.empty;
+            });
+          }
         });
       });
     });
