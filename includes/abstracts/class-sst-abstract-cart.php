@@ -250,7 +250,7 @@ abstract class SST_Abstract_Cart {
 			}
 		}
 
-		if ( apply_filters( 'wootax_save_packages_for_capture', true ) ) {
+		if ( apply_filters( 'wootax_save_packages_for_capture', true, $this ) ) {
 			$this->set_packages( $packages );
 		}
 

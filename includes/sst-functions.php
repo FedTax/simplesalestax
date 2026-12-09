@@ -380,11 +380,19 @@ function sst_order_calculate_taxes( $order ) {
 		return new WP_Error( 'invalid_order', 'Invalid order.' );
 	}
 
-	$_order = new SST_Order( $order );
+	$renewal = function_exists( 'wcs_order_contains_renewal' ) && wcs_order_contains_renewal( $order );
+	$_order  = new SST_Order( $order, $renewal );
 
 	try {
-		$_order->calculate_taxes();
-		$_order->calculate_totals( false );
+		if ( $renewal && 'pending' === $_order->get_taxcloud_status() && ! $order->get_refunds() ) {
+			if ( $order->is_paid() || $order->get_date_paid() ) {
+				return new WP_Error( 'renewal_already_paid', __( 'This renewal has already been paid. Reconcile the recorded tax with TaxCloud.', 'simple-sales-tax' ) );
+			}
+			$_order->calculate_renewal_totals();
+		} else {
+			$_order->calculate_taxes();
+			$_order->calculate_totals( false );
+		}
 	} catch ( Exception $ex ) {
 		return new WP_Error( 'calculate_error', $ex->getMessage() );
 	}
