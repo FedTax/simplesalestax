@@ -135,13 +135,14 @@ class SST_Order extends SST_Abstract_Cart {
 	 */
 	public function calculate_renewal_totals() {
 		$this->set_packages( array() );
-		$this->update_meta( 'renewal_quote_hash', '' );
 		$calculated  = $this->calculate_taxes();
 		$packages    = $this->get_packages();
 		$fingerprint = ( $calculated && $this->has_capturable_packages( $packages ) )
 			? $this->get_renewal_order_fingerprint()
 			: '';
-		$this->update_meta( 'renewal_quote_hash', $fingerprint );
+		if ( '' !== $fingerprint ) {
+			$this->update_meta( 'renewal_quote_hash', $fingerprint );
+		}
 		$this->order->calculate_totals( false );
 
 		if ( ! $this->is_integration_active() || 'data_mover' === sst_integration_mode() ) {
@@ -241,52 +242,79 @@ class SST_Order extends SST_Abstract_Cart {
 
 		$decimals = wc_get_price_decimals();
 		$items    = array();
-		foreach ( $this->order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
-			$id   = method_exists( $item, 'get_id' ) ? (int) $item->get_id() : (int) $item_id;
+		foreach ( $this->order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item ) {
 			$type = method_exists( $item, 'get_type' ) ? (string) $item->get_type() : ( isset( $item->type ) ? (string) $item->type : '' );
 
 			if ( method_exists( $item, 'get_total' ) ) {
-				$total = round( (float) $item->get_total(), $decimals );
+				$raw_total = round( (float) $item->get_total(), $decimals );
 			} elseif ( isset( $item->total ) ) {
-				$total = round( (float) $item->total, $decimals );
+				$raw_total = round( (float) $item->total, $decimals );
 			} else {
-				$total = 0.0;
+				$raw_total = 0.0;
 			}
+			// Format numbers as canonical strings so hashes stay identical across SAPIs
+			// with different PHP serialize_precision settings (e.g. PHP-FPM 17 vs CLI -1).
+			$total = number_format( 0.0 === $raw_total ? 0.0 : $raw_total, $decimals, '.', '' );
 
+			// Omit volatile database item IDs so unsaved items assigned IDs during save()
+			// do not invalidate the fingerprint.
 			$entry = array(
-				'id'    => $id,
 				'type'  => $type,
 				'total' => $total,
 			);
 
 			if ( 'line_item' === $type ) {
+				$raw_qty               = method_exists( $item, 'get_quantity' ) ? (float) $item->get_quantity() : 1.0;
 				$entry['product_id']   = method_exists( $item, 'get_product_id' ) ? (int) $item->get_product_id() : 0;
 				$entry['variation_id'] = method_exists( $item, 'get_variation_id' ) ? (int) $item->get_variation_id() : 0;
-				$entry['quantity']     = method_exists( $item, 'get_quantity' ) ? (float) $item->get_quantity() : 1.0;
+				$entry['quantity']     = rtrim( rtrim( number_format( 0.0 === $raw_qty ? 0.0 : $raw_qty, 6, '.', '' ), '0' ), '.' );
+				if ( method_exists( $item, 'get_tax_status' ) ) {
+					$entry['tax_status'] = (string) $item->get_tax_status();
+				}
 			} elseif ( 'shipping' === $type ) {
 				$entry['method_id'] = method_exists( $item, 'get_method_id' ) ? (string) $item->get_method_id() : '';
+			} elseif ( 'fee' === $type ) {
+				$entry['name'] = method_exists( $item, 'get_name' ) ? (string) $item->get_name() : ( isset( $item->name ) ? (string) $item->name : '' );
+				if ( method_exists( $item, 'get_tax_status' ) ) {
+					$entry['tax_status'] = (string) $item->get_tax_status();
+				}
 			}
 
 			$items[] = $entry;
 		}
 
-		$address_methods = array(
+		usort(
+			$items,
+			static function ( $a, $b ) {
+				return strcmp( (string) wp_json_encode( $a ), (string) wp_json_encode( $b ) );
+			}
+		);
+
+		$shipping_methods = array(
 			'get_shipping_country',
 			'get_shipping_address_1',
 			'get_shipping_address_2',
 			'get_shipping_city',
 			'get_shipping_state',
 			'get_shipping_postcode',
-			'get_billing_country',
-			'get_billing_address_1',
-			'get_billing_address_2',
-			'get_billing_city',
-			'get_billing_state',
-			'get_billing_postcode',
 		);
-		$addresses = array();
-		foreach ( $address_methods as $method ) {
+		$addresses        = array();
+		foreach ( $shipping_methods as $method ) {
 			$addresses[ $method ] = method_exists( $this->order, $method ) ? (string) $this->order->{$method}() : '';
+		}
+
+		if ( $this->should_include_billing_in_renewal_fingerprint( $addresses ) ) {
+			$billing_methods = array(
+				'get_billing_country',
+				'get_billing_address_1',
+				'get_billing_address_2',
+				'get_billing_city',
+				'get_billing_state',
+				'get_billing_postcode',
+			);
+			foreach ( $billing_methods as $method ) {
+				$addresses[ $method ] = method_exists( $this->order, $method ) ? (string) $this->order->{$method}() : '';
+			}
 		}
 
 		return md5(
@@ -298,6 +326,46 @@ class SST_Order extends SST_Abstract_Cart {
 				)
 			)
 		);
+	}
+
+	/**
+	 * Whether the billing address can affect TaxCloud calculation for this renewal order.
+	 *
+	 * Physical renewals with a shipping address only send the shipping destination to TaxCloud,
+	 * so card/gateway billing updates (e.g. during order-pay) should not invalidate the quote.
+	 *
+	 * @param array $shipping_addresses Collected shipping address fields.
+	 *
+	 * @return bool
+	 */
+	private function should_include_billing_in_renewal_fingerprint( $shipping_addresses ) {
+		if ( '' === $shipping_addresses['get_shipping_country'] || '' === $shipping_addresses['get_shipping_state'] ) {
+			return true;
+		}
+
+		$virtual_uses_billing = 'yes' !== SST_Settings::get( 'disable_virtual_split' );
+		$check_one_time_ship  = class_exists( 'WC_Subscriptions_Product' ) && method_exists( 'WC_Subscriptions_Product', 'needs_one_time_shipping' );
+
+		foreach ( $this->order->get_items( 'line_item' ) as $item ) {
+			if ( ! is_object( $item ) || ! method_exists( $item, 'get_product' ) ) {
+				continue;
+			}
+
+			$product = $item->get_product();
+			if ( ! is_object( $product ) ) {
+				continue;
+			}
+
+			if ( $virtual_uses_billing && method_exists( $product, 'needs_shipping' ) && ! $product->needs_shipping() ) {
+				return true;
+			}
+
+			if ( $check_one_time_ship && WC_Subscriptions_Product::needs_one_time_shipping( $product ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -371,6 +439,12 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		$this->update_meta( 'packages', $packages );
+		// Replacing packages outside calculate_renewal_totals() (e.g. a customer
+		// paying an existing renewal order via Checkout) must not leave a stale
+		// pre-checkout renewal quote hash behind.
+		if ( '' !== (string) $this->get_meta( 'renewal_quote_hash' ) ) {
+			$this->update_meta( 'renewal_quote_hash', '' );
+		}
 	}
 
 	/**

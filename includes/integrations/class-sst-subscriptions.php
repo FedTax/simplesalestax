@@ -142,6 +142,27 @@ class SST_Subscriptions {
 			return;
 		}
 
+		// Storefront / Blocks checkout (including WCS_Cart_Renewal reusing an existing
+		// renewal order) and REST API orders are handled by SST_Checkout / SST_Order_Controller.
+		if ( defined( 'WOOCOMMERCE_CHECKOUT' ) && WOOCOMMERCE_CHECKOUT ) {
+			return;
+		}
+
+		if ( function_exists( 'WC' ) && WC() ) {
+			if ( method_exists( WC(), 'is_store_api_request' ) && WC()->is_store_api_request() ) {
+				return;
+			}
+
+			if (
+				method_exists( WC(), 'is_rest_api_request' )
+				&& WC()->is_rest_api_request()
+				&& method_exists( $order, 'get_created_via' )
+				&& 'rest-api' === $order->get_created_via()
+			) {
+				return;
+			}
+		}
+
 		$order_id = (int) $order->get_id();
 		if ( ! empty( $this->recalculating_renewals[ $order_id ] ) ) {
 			return;
@@ -201,7 +222,11 @@ class SST_Subscriptions {
 			return;
 		}
 
-		if ( method_exists( $renewal_order, 'needs_payment' ) && ! $renewal_order->needs_payment() ) {
+		if ( method_exists( $renewal_order, 'has_status' ) ) {
+			if ( ! $renewal_order->has_status( array( 'pending', 'failed' ) ) ) {
+				return;
+			}
+		} elseif ( method_exists( $renewal_order, 'needs_payment' ) && ! $renewal_order->needs_payment() ) {
 			return;
 		}
 
@@ -218,7 +243,7 @@ class SST_Subscriptions {
 	}
 
 	/**
-	 * Whether a renewal order is already paid or refunded and must not be re-quoted.
+	 * Whether a renewal order is already paid, refunded, or inactive and must not be re-quoted.
 	 *
 	 * @param WC_Order $order Renewal order.
 	 *
@@ -230,6 +255,7 @@ class SST_Subscriptions {
 			|| ( method_exists( $order, 'get_date_paid' ) && $order->get_date_paid() )
 			|| ( method_exists( $order, 'get_refunds' ) && $order->get_refunds() )
 			|| 0.0 < (float) $order->get_total_refunded()
+			|| ( method_exists( $order, 'has_status' ) && $order->has_status( array( 'cancelled', 'refunded', 'trash', 'auto-draft', 'checkout-draft' ) ) )
 		);
 	}
 

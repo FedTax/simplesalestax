@@ -88,6 +88,7 @@ function sst_format_order_items( $items = array() ) { return WC_Subscriptions_Pr
 function sst_create_package( $package = array() ) { return $package; }
 function wcs_order_contains_renewal() { return true; }
 function wcs_get_subscription( $id ) { return $GLOBALS['test_subscriptions'][ $id ] ?? null; }
+function WC() { return $GLOBALS['mock_wc'] ?? null; }
 function TaxCloud() { return new Renewal_Test_Lookup(); }
 
 class WP_Error {
@@ -145,6 +146,7 @@ class Renewal_Test_Item {
 	public $id;
 	public $type;
 	public $total;
+	public $needs_shipping = true;
 	private $taxes;
 
 	public function __construct( $id, $type, $total, $tax ) {
@@ -156,6 +158,7 @@ class Renewal_Test_Item {
 
 	public function get_id() { return $this->id; }
 	public function get_product() { return $this; }
+	public function needs_shipping() { return $this->needs_shipping; }
 	public function get_taxes( $context = 'view' ) { return $this->taxes; }
 	public function save() {}
 
@@ -185,20 +188,29 @@ class WC_Order {
 	public $status = 'pending';
 	public $deleted = false;
 	public $shipping_country = 'US';
+	public $shipping_state = 'TX';
 	public $billing_country = '';
+	public $billing_postcode = '78701';
+	public $assign_ids_on_save = false;
 	public function get_total_tax() { return round( array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes ), wc_get_price_decimals() ); }
 	public function get_shipping_country() { return $this->shipping_country; }
+	public function get_shipping_address_1() { return '100 Fixture Way'; }
+	public function get_shipping_address_2() { return ''; }
+	public function get_shipping_city() { return 'Austin'; }
+	public function get_shipping_state() { return $this->shipping_state; }
+	public function get_shipping_postcode() { return '78701'; }
 	public function get_billing_country() { return $this->billing_country; }
 	public function get_billing_address_1() { return '100 Fixture Way'; }
 	public function get_billing_address_2() { return ''; }
 	public function get_billing_city() { return 'Austin'; }
 	public function get_billing_state() { return 'TX'; }
-	public function get_billing_postcode() { return '78701'; }
+	public function get_billing_postcode() { return $this->billing_postcode; }
 	public function get_user_id() { return $this->user_id; }
 	public function get_created_via() { return $this->created_via; }
 	public function is_paid() { return $this->paid; }
 	public function get_date_paid() { return $this->paid ? '2026-10-20' : null; }
-	public function needs_payment() { return ! $this->paid && 'pending' === $this->status; }
+	public function has_status( $statuses ) { return in_array( $this->status, (array) $statuses, true ); }
+	public function needs_payment() { return ! $this->paid && 'pending' === $this->status && $this->total > 0; }
 	public function get_refunds() { return array(); }
 	public function get_last_order( $return = 'ids', $order_types = 'any' ) { return $this->last_renewal; }
 	public function update_status( $status, $note ) { $this->status = $status; $this->add_order_note( $note ); }
@@ -631,5 +643,124 @@ renewal_expect( 1, count( $no_ship_packages ), 'One-time-shipping renewal create
 renewal_expect( 29207, $no_ship_packages[0]['user']['ID'], 'No-ship renewal package preserves order customer ID over current user' );
 WC_Subscriptions_Product::$one_time_shipping = false;
 $GLOBALS['current_user_id'] = 0;
+
+// Renewal quote fingerprint must be identical across PHP SAPIs with different
+// serialize_precision settings (e.g., PHP-FPM 17 vs WP-CLI/Cron -1 for 35.99).
+$prev_precision = ini_get( 'serialize_precision' );
+try {
+	ini_set( 'serialize_precision', '17' );
+	$cross_sapi_renewal = renewal_fixture( $subscription, array( array( 3.74, 0.0, 0.0 ) ) );
+	$cross_sapi_renewal->id = 435607;
+	$cross_sapi_renewal->items[101]->total = 35.99;
+	$cross_sapi_renewal->dynamic_packages = true;
+	run_renewal( $cross_sapi_renewal, $subscription, 1, 'Renewal quoted under serialize_precision=17 succeeds' );
+
+	ini_set( 'serialize_precision', '-1' );
+	renewal_expect(
+		true,
+		( new SST_Order( $cross_sapi_renewal, true ) )->has_valid_renewal_quote(),
+		'Renewal quote fingerprint remains valid across serialize_precision 17 and -1'
+	);
+} finally {
+	if ( false !== $prev_precision ) {
+		ini_set( 'serialize_precision', (string) $prev_precision );
+	}
+}
+
+// Unsaved items assigned database IDs during save() must not invalidate the renewal quote fingerprint.
+$unsaved_item_renewal = renewal_fixture( $subscription, array( $quote ) );
+$unsaved_item_renewal->id = 435608;
+$unsaved_fee = new Renewal_Test_Item( 0, 'fee', -5.0, 0.0 );
+$unsaved_item_renewal->items[0] = $unsaved_fee;
+run_renewal( $unsaved_item_renewal, $subscription, 1, 'Renewal with unsaved fee item quotes cleanly' );
+$unsaved_fee->id = 9999;
+unset( $unsaved_item_renewal->items[0] );
+$unsaved_item_renewal->items[9999] = $unsaved_fee;
+renewal_expect(
+	true,
+	( new SST_Order( $unsaved_item_renewal, true ) )->has_valid_renewal_quote(),
+	'Persisting an unsaved item ID does not invalidate the renewal quote fingerprint'
+);
+
+// Billing address changes on a virtual renewal (with virtual split enabled) DO invalidate the quote hash,
+// while billing-only changes on a physical renewal do NOT invalidate it.
+$virtual_renewal = renewal_fixture( $subscription, array( $quote ) );
+$virtual_renewal->id = 435609;
+$virtual_renewal->items[101]->needs_shipping = false;
+run_renewal( $virtual_renewal, $subscription, 1, 'Virtual renewal quotes cleanly' );
+$virtual_renewal->billing_postcode = '78702';
+renewal_expect(
+	false,
+	( new SST_Order( $virtual_renewal, true ) )->has_valid_renewal_quote(),
+	'Billing postcode change on virtual renewal invalidates quote hash'
+);
+
+$physical_renewal = renewal_fixture( $subscription, array( $quote ) );
+$physical_renewal->id = 435614;
+run_renewal( $physical_renewal, $subscription, 1, 'Physical renewal quotes cleanly' );
+$physical_renewal->billing_postcode = '78702';
+renewal_expect(
+	true,
+	( new SST_Order( $physical_renewal, true ) )->has_valid_renewal_quote(),
+	'Billing postcode change on physical renewal does not invalidate quote hash'
+);
+
+// Cancelled, trashed, and draft renewal orders are locked and ignored by calculate_totals(true).
+foreach ( array( 'cancelled', 'trash', 'auto-draft', 'checkout-draft' ) as $locked_status ) {
+	$locked_renewal = renewal_fixture( $subscription, array( $quote ) );
+	$locked_renewal->id = 435610;
+	$locked_renewal->status = $locked_status;
+	$locked_renewal->meta['_wootax_status'] = 'pending';
+	$locked_renewal->allow_native_tax_recalc = true;
+	$locked_renewal->calculate_totals( true );
+	renewal_expect( 0, Renewal_Test_Lookup::$calls, "Inactive ($locked_status) renewal ignores calculate_totals(true)" );
+	renewal_expect( $locked_status, $locked_renewal->status, "Inactive ($locked_status) renewal keeps its status" );
+}
+
+// Active Store API checkout (e.g. WCS_Cart_Renewal reusing an existing subscription renewal) and
+// REST API rest-api orders are skipped by recalc_taxes_after_renewal_totals().
+$GLOBALS['mock_wc'] = new class {
+	public $store_api = true;
+	public $rest_api  = false;
+	public function is_store_api_request() { return $this->store_api; }
+	public function is_rest_api_request() { return $this->rest_api; }
+};
+$reused_store_api_renewal = renewal_fixture( $subscription, array( $quote ) );
+$reused_store_api_renewal->id = 435611;
+$reused_store_api_renewal->created_via = 'subscription';
+$reused_store_api_renewal->meta['_wootax_status'] = 'pending';
+$reused_store_api_renewal->allow_native_tax_recalc = true;
+$reused_store_api_renewal->calculate_totals( true );
+renewal_expect( 0, Renewal_Test_Lookup::$calls, 'Store API request skips renewal after_calculate_totals even when created_via is subscription' );
+
+$GLOBALS['mock_wc']->store_api = false;
+$GLOBALS['mock_wc']->rest_api  = true;
+$rest_renewal = renewal_fixture( $subscription, array( $quote ) );
+$rest_renewal->id = 435612;
+$rest_renewal->created_via = 'rest-api';
+$rest_renewal->meta['_wootax_status'] = 'pending';
+$rest_renewal->allow_native_tax_recalc = true;
+$rest_renewal->calculate_totals( true );
+renewal_expect( 0, Renewal_Test_Lookup::$calls, 'REST API rest-api renewal skips duplicate priority-20 recalculation' );
+$GLOBALS['mock_wc'] = null;
+
+// A 100%-discounted pending renewal ($0 total, needs_payment() === false) mutated before priority 10
+// is still re-quoted at priority 9 so stale pre-discount quotes are replaced.
+$free_discounted = renewal_fixture( $subscription, array( $quote, array( 0.0, 0.0, 0.0 ) ) );
+$free_discounted->id = 435613;
+$free_discounted->dynamic_packages = true;
+run_renewal( $free_discounted, $subscription, 1, 'Initial taxable renewal before 100% discount mutation' );
+$free_discounted->items[101]->total = 0.0;
+$free_discounted->items[102]->total = 0.0;
+$free_discounted->items[103]->total = 0.0;
+$free_discounted->cart_taxes = array();
+$free_discounted->shipping_taxes = array();
+$free_discounted->calculate_totals( false );
+renewal_expect( false, $free_discounted->needs_payment(), '100%-discounted $0 renewal reports needs_payment() false' );
+$subscription->last_renewal = $free_discounted;
+$GLOBALS['test_subscriptions'][ $subscription->get_id() ] = $subscription;
+do_action( 'woocommerce_scheduled_subscription_payment', $subscription->get_id() );
+renewal_expect( 2, Renewal_Test_Lookup::$calls, 'Pre-payment guard re-quotes 100%-discounted $0 pending renewal' );
+renewal_expect( true, ( new SST_Order( $free_discounted, true ) )->has_valid_renewal_quote(), '100%-discounted $0 renewal finishes with valid matching quote' );
 
 echo "Subscription renewal tax regression checks passed ($assertions assertions).\n";
