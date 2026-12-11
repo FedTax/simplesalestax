@@ -45,6 +45,7 @@ class SST_Order extends SST_Abstract_Cart {
 		'exempt_cert'          => '',
 		'single_purchase_cert' => null,
 		'status'               => 'pending',
+		'renewal_quote_hash'   => '',
 	);
 
 	/**
@@ -134,28 +135,67 @@ class SST_Order extends SST_Abstract_Cart {
 	 */
 	public function calculate_renewal_totals() {
 		$this->set_packages( array() );
-		$calculated = $this->calculate_taxes();
+		$this->update_meta( 'renewal_quote_hash', '' );
+		$calculated  = $this->calculate_taxes();
+		$packages    = $this->get_packages();
+		$fingerprint = ( $calculated && $this->has_capturable_packages( $packages ) )
+			? $this->get_renewal_order_fingerprint()
+			: '';
+		$this->update_meta( 'renewal_quote_hash', $fingerprint );
 		$this->order->calculate_totals( false );
 
 		if ( ! $this->is_integration_active() || 'data_mover' === sst_integration_mode() ) {
 			return;
 		}
 
-		$packages = $this->get_packages();
-		$country  = $this->order->get_shipping_country() ?: $this->order->get_billing_country();
+		$country = $this->order->get_shipping_country() ?: $this->order->get_billing_country();
 		if ( ! $packages && 'US' !== $country ) {
 			return;
 		}
 
 		if ( ! $calculated || ! $this->renewal_quote_matches_order( $packages ) ) {
+			if ( '' !== $fingerprint ) {
+				$this->update_meta( 'renewal_quote_hash', '' );
+				if ( method_exists( $this->order, 'save' ) ) {
+					$this->order->save();
+				}
+			}
 			throw new RuntimeException( __( 'TaxCloud could not confirm the tax for this renewal. Recalculate the order tax and verify the total before retrying payment.', 'simple-sales-tax' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
 		}
 	}
 
-	/** Check every saved quote line, including valid zero amounts, against the payable tax. */
+	/**
+	 * Whether this renewal already has a TaxCloud quote matching its current items,
+	 * addresses, and tax, or legitimately falls outside real-time US coverage.
+	 *
+	 * @return bool
+	 */
+	public function has_valid_renewal_quote() {
+		if ( ! $this->is_integration_active() || 'data_mover' === sst_integration_mode() ) {
+			return true;
+		}
+
+		$packages = $this->get_packages();
+		$country  = $this->order->get_shipping_country() ?: $this->order->get_billing_country();
+		if ( ! $packages && 'US' !== $country ) {
+			return true;
+		}
+
+		return $this->renewal_quote_matches_order( $packages );
+	}
+
+	/** Check every saved quote line, including valid zero amounts, against the payable order. */
 	private function renewal_quote_matches_order( $packages ) {
 		if ( ! $this->has_capturable_packages( $packages ) ) {
 			return false;
+		}
+
+		$saved_hash = (string) $this->get_meta( 'renewal_quote_hash' );
+		if ( '' !== $saved_hash ) {
+			$current_hash = $this->get_renewal_order_fingerprint();
+			if ( '' !== $current_hash && ! hash_equals( $saved_hash, $current_hash ) ) {
+				return false;
+			}
 		}
 
 		$decimals          = wc_get_price_decimals();
@@ -184,6 +224,80 @@ class SST_Order extends SST_Abstract_Cart {
 
 		$precision = function_exists( 'wc_get_rounding_precision' ) ? wc_get_rounding_precision() : max( $decimals + 2, 6 );
 		return round( round( $quoted, $precision ), $decimals ) === round( (float) $this->order->get_total_tax(), $decimals );
+	}
+
+	/**
+	 * Build a deterministic fingerprint of the taxable order inputs used for a renewal quote.
+	 *
+	 * Detects post-quote price, quantity, shipping, fee, address, or exemption mutations
+	 * even when tax remains $0 or the caller invokes calculate_totals( false ).
+	 *
+	 * @return string Empty string when order items cannot be inspected.
+	 */
+	private function get_renewal_order_fingerprint() {
+		if ( ! method_exists( $this->order, 'get_items' ) ) {
+			return '';
+		}
+
+		$decimals = wc_get_price_decimals();
+		$items    = array();
+		foreach ( $this->order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item_id => $item ) {
+			$id   = method_exists( $item, 'get_id' ) ? (int) $item->get_id() : (int) $item_id;
+			$type = method_exists( $item, 'get_type' ) ? (string) $item->get_type() : ( isset( $item->type ) ? (string) $item->type : '' );
+
+			if ( method_exists( $item, 'get_total' ) ) {
+				$total = round( (float) $item->get_total(), $decimals );
+			} elseif ( isset( $item->total ) ) {
+				$total = round( (float) $item->total, $decimals );
+			} else {
+				$total = 0.0;
+			}
+
+			$entry = array(
+				'id'    => $id,
+				'type'  => $type,
+				'total' => $total,
+			);
+
+			if ( 'line_item' === $type ) {
+				$entry['product_id']   = method_exists( $item, 'get_product_id' ) ? (int) $item->get_product_id() : 0;
+				$entry['variation_id'] = method_exists( $item, 'get_variation_id' ) ? (int) $item->get_variation_id() : 0;
+				$entry['quantity']     = method_exists( $item, 'get_quantity' ) ? (float) $item->get_quantity() : 1.0;
+			} elseif ( 'shipping' === $type ) {
+				$entry['method_id'] = method_exists( $item, 'get_method_id' ) ? (string) $item->get_method_id() : '';
+			}
+
+			$items[] = $entry;
+		}
+
+		$address_methods = array(
+			'get_shipping_country',
+			'get_shipping_address_1',
+			'get_shipping_address_2',
+			'get_shipping_city',
+			'get_shipping_state',
+			'get_shipping_postcode',
+			'get_billing_country',
+			'get_billing_address_1',
+			'get_billing_address_2',
+			'get_billing_city',
+			'get_billing_state',
+			'get_billing_postcode',
+		);
+		$addresses = array();
+		foreach ( $address_methods as $method ) {
+			$addresses[ $method ] = method_exists( $this->order, $method ) ? (string) $this->order->{$method}() : '';
+		}
+
+		return md5(
+			wp_json_encode(
+				array(
+					'items'     => $items,
+					'addresses' => $addresses,
+					'cert'      => (string) $this->get_certificate_id(),
+				)
+			)
+		);
 	}
 
 	/**
@@ -929,7 +1043,7 @@ class SST_Order extends SST_Abstract_Cart {
 
 		$packages = $this->get_packages();
 		if ( function_exists( 'wcs_order_contains_renewal' ) && wcs_order_contains_renewal( $order ) && ! $this->renewal_quote_matches_order( $packages ) ) {
-			$message = __( 'TaxCloud capture skipped because the saved renewal quote is missing, incomplete, or differs from the WooCommerce tax. Reconcile this order before reporting it.', 'simple-sales-tax' );
+			$message = __( 'TaxCloud capture skipped because the saved renewal quote is missing, incomplete, or differs from the WooCommerce order. Reconcile this order before reporting it.', 'simple-sales-tax' );
 			$order->add_order_note( $message );
 			$this->handle_error( $message );
 			return false;
