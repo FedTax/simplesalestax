@@ -16,6 +16,20 @@ if ( ! defined( 'ABSPATH' ) ) {
 class SST_Subscriptions {
 
 	/**
+	 * Renewal order IDs whose creation-time TaxCloud calculation has run in this request.
+	 *
+	 * @var array<int, bool>
+	 */
+	private $recalculated_renewals = array();
+
+	/**
+	 * Re-entrancy guard for renewal tax recalculation keyed by order ID.
+	 *
+	 * @var array<int, bool>
+	 */
+	private $recalculating_renewals = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 5.0
@@ -31,7 +45,9 @@ class SST_Subscriptions {
 		add_filter( 'wc_subscriptions_subscription_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_renewal_order_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_resubscribe_order_data', array( $this, 'exclude_address_verification_meta' ) );
-		add_filter( 'wcs_renewal_order_created', array( $this, 'recalc_taxes_for_renewal' ), 100, 2 );
+		add_filter( 'wcs_renewal_order_created', array( $this, 'recalc_taxes_for_renewal' ), PHP_INT_MAX, 2 );
+		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'recalc_taxes_after_renewal_totals' ), 20, 2 );
+		add_action( 'woocommerce_scheduled_subscription_payment', array( $this, 'ensure_renewal_taxes_before_payment' ), 9, 1 );
 		add_filter( 'wootax_save_packages_for_capture', array( $this, 'should_save_packages_for_capture' ), 10, 2 );
 		add_filter( 'woocommerce_subscriptions_calculated_total', array( $this, 'filter_calculated_total' ) );
 	}
@@ -68,7 +84,11 @@ class SST_Subscriptions {
 	 * @return array Data without the original order's address verification metadata.
 	 */
 	public function exclude_address_verification_meta( $data ) {
-		unset( $data['_sst_shipping_address_verification'], $data['_sst_shipping_address_verification_notes'] );
+		unset(
+			$data['_sst_shipping_address_verification'],
+			$data['_sst_shipping_address_verification_notes'],
+			$data['_wootax_renewal_quote_hash']
+		);
 		return $data;
 	}
 
@@ -89,10 +109,182 @@ class SST_Subscriptions {
 		/* Reset status to ensure Lookup isn't blocked */
 		$order->update_meta( 'status', 'pending' );
 
+		$order_id = (int) $order->get_id();
+		$this->recalculated_renewals[ $order_id ] = true;
+
+		$this->recalculate_renewal_order( $renewal_order, $subscription );
+
+		return $renewal_order;
+	}
+
+	/**
+	 * Re-quote TaxCloud taxes if another plugin calls calculate_totals( true ) on an
+	 * unpaid pending renewal order after renewal creation, which otherwise wipes SST
+	 * taxes via WooCommerce's native tax tables.
+	 *
+	 * @param bool     $and_taxes Whether WooCommerce recalculated taxes.
+	 * @param WC_Order $order     Order object.
+	 */
+	public function recalc_taxes_after_renewal_totals( $and_taxes, $order ) {
+		if ( ! $and_taxes || ! $order instanceof WC_Order || $order instanceof WC_Order_Refund ) {
+			return;
+		}
+
+		if ( function_exists( 'wcs_is_subscription' ) && wcs_is_subscription( $order ) ) {
+			return;
+		}
+
+		if ( ! function_exists( 'wcs_order_contains_renewal' ) || ! wcs_order_contains_renewal( $order ) ) {
+			return;
+		}
+
+		if ( method_exists( $order, 'get_created_via' ) && in_array( $order->get_created_via(), array( 'checkout', 'store-api' ), true ) ) {
+			return;
+		}
+
+		// Storefront / Blocks checkout (including WCS_Cart_Renewal reusing an existing
+		// renewal order) and REST API orders are handled by SST_Checkout / SST_Order_Controller.
+		if ( defined( 'WOOCOMMERCE_CHECKOUT' ) && WOOCOMMERCE_CHECKOUT ) {
+			return;
+		}
+
+		if ( function_exists( 'WC' ) && WC() ) {
+			if ( method_exists( WC(), 'is_store_api_request' ) && WC()->is_store_api_request() ) {
+				return;
+			}
+
+			if (
+				method_exists( WC(), 'is_rest_api_request' )
+				&& WC()->is_rest_api_request()
+				&& method_exists( $order, 'get_created_via' )
+				&& 'rest-api' === $order->get_created_via()
+			) {
+				return;
+			}
+		}
+
+		$order_id = (int) $order->get_id();
+		if ( ! empty( $this->recalculating_renewals[ $order_id ] ) ) {
+			return;
+		}
+
+		// During wcs_renewal_order_created, let recalc_taxes_for_renewal() run once at
+		// PHP_INT_MAX instead of quoting twice when an earlier discount plugin recalculates.
+		if ( doing_filter( 'wcs_renewal_order_created' ) && empty( $this->recalculated_renewals[ $order_id ] ) ) {
+			return;
+		}
+
+		if ( $this->is_renewal_order_locked( $order ) ) {
+			return;
+		}
+
+		$sst_order = new SST_Order( $order, true );
+		if ( 'pending' !== $sst_order->get_taxcloud_status() || $sst_order->has_valid_renewal_quote() ) {
+			return;
+		}
+
+		$this->recalculate_renewal_order( $order, null );
+	}
+
+	/**
+	 * Verify right before WCS dispatches scheduled gateway payment (priority 10)
+	 * that the unpaid renewal still has a TaxCloud quote matching its current items.
+	 *
+	 * Catches custom plugins that discount or mutate the renewal order between
+	 * prepare_renewal() (priority 1) and gateway payment (priority 10), even if
+	 * they pass $and_taxes = false or save items without calling calculate_totals().
+	 *
+	 * @param int|WC_Subscription $subscription_id Subscription ID or object.
+	 */
+	public function ensure_renewal_taxes_before_payment( $subscription_id ) {
+		if ( ! is_object( $subscription_id ) && ! function_exists( 'wcs_get_subscription' ) ) {
+			return;
+		}
+
+		$subscription = is_object( $subscription_id ) ? $subscription_id : wcs_get_subscription( $subscription_id );
+		if ( ! is_object( $subscription ) || ! method_exists( $subscription, 'get_last_order' ) ) {
+			return;
+		}
+
+		if (
+			( method_exists( $subscription, 'is_manual' ) && $subscription->is_manual() )
+			|| (
+				function_exists( 'wcs_get_subscription_ended_statuses' )
+				&& method_exists( $subscription, 'has_status' )
+				&& $subscription->has_status( wcs_get_subscription_ended_statuses() )
+			)
+		) {
+			return;
+		}
+
+		$renewal_order = $subscription->get_last_order( 'all', 'renewal' );
+		if ( ! $renewal_order instanceof WC_Order ) {
+			return;
+		}
+
+		if ( method_exists( $renewal_order, 'has_status' ) ) {
+			if ( ! $renewal_order->has_status( array( 'pending', 'failed' ) ) ) {
+				return;
+			}
+		} elseif ( method_exists( $renewal_order, 'needs_payment' ) && ! $renewal_order->needs_payment() ) {
+			return;
+		}
+
+		if ( $this->is_renewal_order_locked( $renewal_order ) ) {
+			return;
+		}
+
+		$sst_order = new SST_Order( $renewal_order, true );
+		if ( 'pending' !== $sst_order->get_taxcloud_status() || $sst_order->has_valid_renewal_quote() ) {
+			return;
+		}
+
+		$this->recalculate_renewal_order( $renewal_order, $subscription );
+	}
+
+	/**
+	 * Whether a renewal order is already paid, refunded, or inactive and must not be re-quoted.
+	 *
+	 * @param WC_Order $order Renewal order.
+	 *
+	 * @return bool
+	 */
+	private function is_renewal_order_locked( $order ) {
+		return (
+			( method_exists( $order, 'is_paid' ) && $order->is_paid() )
+			|| ( method_exists( $order, 'get_date_paid' ) && $order->get_date_paid() )
+			|| ( method_exists( $order, 'get_refunds' ) && $order->get_refunds() )
+			|| 0.0 < (float) $order->get_total_refunded()
+			|| ( method_exists( $order, 'has_status' ) && $order->has_status( array( 'cancelled', 'refunded', 'trash', 'auto-draft', 'checkout-draft' ) ) )
+		);
+	}
+
+	/**
+	 * Recalculate renewal taxes with consistent failure handling across hooks.
+	 *
+	 * @param WC_Order             $renewal_order Renewal order to recalculate.
+	 * @param WC_Subscription|null $subscription  Related subscription, if known.
+	 *
+	 * @throws Throwable Rethrows during scheduled payment, Health Check, or modal early renewal.
+	 */
+	private function recalculate_renewal_order( $renewal_order, $subscription = null ) {
+		$order    = new SST_Order( $renewal_order, true );
+		$order_id = (int) $order->get_id();
+
+		if ( ! empty( $this->recalculating_renewals[ $order_id ] ) ) {
+			return;
+		}
+
+		$this->recalculating_renewals[ $order_id ] = true;
 		try {
 			$order->calculate_renewal_totals();
 		} catch ( Throwable $ex ) {
 			SST_Logger::order_log( __( 'Failed to calculate sales tax for renewal order.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
+
+			if ( null === $subscription && function_exists( 'wcs_get_subscriptions_for_renewal_order' ) ) {
+				$subscriptions = wcs_get_subscriptions_for_renewal_order( $renewal_order );
+				$subscription  = is_array( $subscriptions ) ? reset( $subscriptions ) : null;
+			}
 
 			// Modal early renewal dispatches payment immediately without checking order status.
 			if ( $this->is_early_renewal_modal_request( $subscription ) ) {
@@ -117,9 +309,9 @@ class SST_Subscriptions {
 			if ( doing_action( 'woocommerce_scheduled_subscription_payment' ) || doing_action( 'wp_ajax_wcs_health_check_tool_call' ) ) {
 				throw $ex;
 			}
+		} finally {
+			unset( $this->recalculating_renewals[ $order_id ] );
 		}
-
-		return $renewal_order;
 	}
 
 	/**
@@ -289,7 +481,7 @@ class SST_Subscriptions {
 				array(
 					'contents'    => $contents,
 					'user'        => array(
-						'ID' => get_current_user_id(),
+						'ID' => $order->get_user_id(),
 					),
 					'destination' => array(
 						'address'   => $order->get_billing_address_1(),
