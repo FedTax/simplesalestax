@@ -37,8 +37,14 @@ class WC_Order {
 	public $refunds = array();
 	public $renewal = false;
 	public $tax = 0;
+	public $items = array();
 	public function get_refunds() { return $this->refunds; }
 	public function get_total_tax() { return $this->tax; }
+	public function get_items( $types = 'line_item' ) {
+		return array_filter( $this->items, static function ( $item ) use ( $types ) {
+			return in_array( $item->type, (array) $types, true );
+		} );
+	}
 	public function add_order_note( $message ) {}
 	public function get_id() { return 605; }
 	public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
@@ -191,6 +197,31 @@ $sst = new Capture_Test_Order( $order );
 $sst->set_packages( $v3_packages );
 expect_same( true, $sst->do_capture(), 'Subtotal rounding captures matching subtotal-rounded renewal quote' );
 unset( $GLOBALS['wp_options']['woocommerce_tax_round_at_subtotal'] );
+
+// DEV-10672: A post-quote line-item price change blocks capture even when order tax still matches (e.g., $0 tax).
+$zero_packages = array( array(
+	'customer_id' => 0,
+	'cart_id'     => 'test-zero-renewal-cart',
+	'cart_items'  => array( array( 'index' => 0, 'type' => 'line_item', 'id' => 503, 'tic' => 0, 'price' => 52.49, 'qty' => 4 ) ),
+	'response'    => array( 'test-zero-renewal-cart' => array( 0.0 ) ),
+) );
+$order = new WC_Order();
+$order->renewal = true;
+$order->tax = 0.0;
+$order->items = array(
+	1372717 => (object) array( 'id' => 1372717, 'type' => 'line_item', 'total' => 209.96 ),
+);
+$sst = new Capture_Test_Order( $order );
+$sst->set_packages( $zero_packages );
+$fingerprint_method = new ReflectionMethod( SST_Order::class, 'get_renewal_order_fingerprint' );
+$fingerprint_method->setAccessible( true );
+$sst->update_meta( 'renewal_quote_hash', $fingerprint_method->invoke( $sst ) );
+$order->items[1372717]->total = 111.96;
+$before = count( $capture_api->requests );
+expect_same( false, $sst->do_capture(), 'Post-quote price discount blocks stale renewal capture even when tax is $0' );
+expect_same( $before, count( $capture_api->requests ), 'Blocked stale renewal sends no capture request' );
+$order->items[1372717]->total = 209.96;
+expect_same( true, $sst->do_capture(), 'Unchanged renewal items match saved quote hash and capture' );
 
 // The configured capture switch blocks lookup and transmission entirely.
 SST_Settings::$capture = 'no';

@@ -8,6 +8,8 @@ define( 'SST_DEFAULT_FEE_TIC', 10010 );
 define( 'SST_SHIPPING_ITEM', 'SHIPPING' );
 
 $filters = array();
+$actions = array();
+$active_filters = array();
 $assertions = 0;
 
 function add_filter( $hook, $callback, $priority = 10, $accepted_args = 1 ) {
@@ -16,19 +18,52 @@ function add_filter( $hook, $callback, $priority = 10, $accepted_args = 1 ) {
 }
 
 function apply_filters( $hook, $value, ...$args ) {
-	global $filters;
+	global $filters, $active_filters;
 	$callbacks = $filters[ $hook ] ?? array();
 	ksort( $callbacks );
-	foreach ( $callbacks as $group ) {
-		foreach ( $group as list( $callback, $accepted_args ) ) {
-			$value = $callback( ...array_slice( array_merge( array( $value ), $args ), 0, $accepted_args ) );
+	$active_filters[ $hook ] = ( $active_filters[ $hook ] ?? 0 ) + 1;
+	try {
+		foreach ( $callbacks as $group ) {
+			foreach ( $group as list( $callback, $accepted_args ) ) {
+				$value = $callback( ...array_slice( array_merge( array( $value ), $args ), 0, $accepted_args ) );
+			}
 		}
+	} finally {
+		--$active_filters[ $hook ];
 	}
 	return $value;
 }
 
+function add_action( $hook, $callback, $priority = 10, $accepted_args = 1 ) {
+	global $actions;
+	$actions[ $hook ][ $priority ][] = array( $callback, $accepted_args );
+}
+
+function do_action( $hook, ...$args ) {
+	global $actions;
+	$callbacks = $actions[ $hook ] ?? array();
+	ksort( $callbacks );
+	$was_active = ! empty( $GLOBALS['current_actions'][ $hook ] );
+	$GLOBALS['current_actions'][ $hook ] = true;
+	try {
+		foreach ( $callbacks as $group ) {
+			foreach ( $group as list( $callback, $accepted_args ) ) {
+				$callback( ...array_slice( $args, 0, $accepted_args ) );
+			}
+		}
+	} finally {
+		if ( ! $was_active ) {
+			unset( $GLOBALS['current_actions'][ $hook ] );
+		}
+	}
+}
+
+function doing_filter( $hook ) {
+	global $active_filters;
+	return ! empty( $active_filters[ $hook ] );
+}
+
 function __( $message ) { return $message; }
-function add_action() {}
 function did_action() { return 0; }
 function doing_action( $hook ) {
 	if ( ! empty( $GLOBALS['scheduled_payment'] ) && 'woocommerce_scheduled_subscription_payment' === $hook ) {
@@ -36,6 +71,7 @@ function doing_action( $hook ) {
 	}
 	return ! empty( $GLOBALS['current_actions'][ $hook ] );
 }
+function get_current_user_id() { return $GLOBALS['current_user_id'] ?? 0; }
 function get_option( $name, $default = false ) { return $GLOBALS['wp_options'][ $name ] ?? $default; }
 function wp_unslash( $value ) { return $value; }
 function wc_add_notice( $message, $type = 'success' ) { $GLOBALS['wc_notices'][] = array( $type, $message ); }
@@ -48,8 +84,10 @@ function sst_integration_mode() { return SST_Settings::get( 'data_mover' ) ? 'da
 function wc_get_price_decimals() { return 2; }
 function wc_round_tax_total( $value, $precision = null ) { return round( (float) $value, is_null( $precision ) ? wc_get_price_decimals() : (int) $precision ); }
 function sst_get_shipping_tic() { return 11010; }
-function sst_format_order_items() { return array(); }
+function sst_format_order_items( $items = array() ) { return WC_Subscriptions_Product::$one_time_shipping ? $items : array(); }
+function sst_create_package( $package = array() ) { return $package; }
 function wcs_order_contains_renewal() { return true; }
+function wcs_get_subscription( $id ) { return $GLOBALS['test_subscriptions'][ $id ] ?? null; }
 function TaxCloud() { return new Renewal_Test_Lookup(); }
 
 class WP_Error {
@@ -82,14 +120,19 @@ class WC_Subscriptions_Cart {
 	public static $calculation_type = 'none';
 	public static function get_calculation_type() { return self::$calculation_type; }
 }
-class WC_Subscriptions_Product { public static function needs_one_time_shipping() { return false; } }
+class WC_Subscriptions_Product {
+	public static $one_time_shipping = false;
+	public static function needs_one_time_shipping() { return self::$one_time_shipping; }
+}
 
 class Renewal_Test_Lookup {
 	public static $responses = array();
 	public static $calls = 0;
+	public static $requests = array();
 
 	public function Lookup( $request ) {
 		++self::$calls;
+		self::$requests[] = $request;
 		$response = array_shift( self::$responses );
 		if ( $response instanceof Throwable ) {
 			throw $response;
@@ -125,6 +168,13 @@ class Renewal_Test_Item {
 }
 
 class WC_Order {
+	public $id = 435569;
+	public $user_id = 51;
+	public $created_via = 'subscription';
+	public $paid = false;
+	public $last_renewal = null;
+	public $dynamic_packages = false;
+	public $allow_native_tax_recalc = false;
 	public $meta = array( '_wootax_status' => 'captured' );
 	public $notes = array();
 	public $items;
@@ -139,6 +189,18 @@ class WC_Order {
 	public function get_total_tax() { return round( array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes ), wc_get_price_decimals() ); }
 	public function get_shipping_country() { return $this->shipping_country; }
 	public function get_billing_country() { return $this->billing_country; }
+	public function get_billing_address_1() { return '100 Fixture Way'; }
+	public function get_billing_address_2() { return ''; }
+	public function get_billing_city() { return 'Austin'; }
+	public function get_billing_state() { return 'TX'; }
+	public function get_billing_postcode() { return '78701'; }
+	public function get_user_id() { return $this->user_id; }
+	public function get_created_via() { return $this->created_via; }
+	public function is_paid() { return $this->paid; }
+	public function get_date_paid() { return $this->paid ? '2026-10-20' : null; }
+	public function needs_payment() { return ! $this->paid && 'pending' === $this->status; }
+	public function get_refunds() { return array(); }
+	public function get_last_order( $return = 'ids', $order_types = 'any' ) { return $this->last_renewal; }
 	public function update_status( $status, $note ) { $this->status = $status; $this->add_order_note( $note ); }
 	public function delete( $force_delete = false ) { $this->deleted = (bool) $force_delete; return true; }
 
@@ -158,7 +220,7 @@ class WC_Order {
 		}
 	}
 
-	public function get_id() { return 435569; }
+	public function get_id() { return $this->id; }
 	public function get_total_refunded() { return 0; }
 	public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
 	public function update_meta_data( $key, $value ) { $this->meta[ $key ] = $value; }
@@ -187,15 +249,23 @@ class WC_Order {
 		}
 	}
 
-	public function calculate_totals( $and_taxes ) {
+	public function calculate_totals( $and_taxes = true ) {
 		if ( $and_taxes ) {
-			throw new RuntimeException( 'The renewal must use the taxes already on its items.' );
+			if ( ! $this->allow_native_tax_recalc ) {
+				throw new RuntimeException( 'The renewal must use the taxes already on its items.' );
+			}
+			// Model WooCommerce's native calculate_taxes() wiping SST rates when standard WC tax tables are empty.
+			foreach ( $this->items as $item ) {
+				$item->set_taxes( array( 'total' => array(), 'subtotal' => array() ) );
+			}
+			$this->update_taxes();
 		}
 		$this->total = $this->get_total_tax();
 		foreach ( $this->items as $item ) {
 			$this->total += $item->total;
 		}
 		$this->total = round( $this->total, wc_get_price_decimals() );
+		do_action( 'woocommerce_order_after_calculate_totals', $and_taxes, $this );
 	}
 }
 
@@ -205,8 +275,11 @@ require getenv( 'SST_ABSTRACT_CART_TEST_FILE' ) ?: dirname( __DIR__ ) . '/includ
 require getenv( 'SST_ORDER_TEST_FILE' ) ?: dirname( __DIR__ ) . '/includes/class-sst-order.php';
 require getenv( 'SST_SUBSCRIPTIONS_TEST_FILE' ) ?: dirname( __DIR__ ) . '/includes/integrations/class-sst-subscriptions.php';
 
-// Supply normalized packages so the real lookup, response handling, and tax writes run.
+// Supply normalized packages from current order items so post-discount lookups send updated prices.
 add_filter( 'wootax_order_packages', static function ( $packages, $order ) {
+	if ( ! empty( $order->dynamic_packages ) ) {
+		return array( renewal_test_package( $order->items[101], $order->items[102], $order->items[103] ) );
+	}
 	return $order->packages;
 }, 10, 2 );
 
@@ -239,6 +312,7 @@ function renewal_fixture( $subscription, $responses, $options = array(), $split 
 	SST_Settings::$settings = array_merge( array( 'tc_id' => 'fixture', 'tc_key' => 'fixture' ), $options );
 	Renewal_Test_Lookup::$responses = $responses;
 	Renewal_Test_Lookup::$calls = 0;
+	Renewal_Test_Lookup::$requests = array();
 	$order = clone $subscription;
 	$order->packages[] = renewal_test_package( $order->items[101], $order->items[102], $order->items[103] );
 	if ( $split ) {
@@ -439,5 +513,123 @@ $sst_order = new SST_Order( $order );
 renewal_expect( true, $sst_order->calculate_taxes(), 'Ordinary order recalculation still succeeds' );
 renewal_expect( array( 42 => 11.0, SST_RATE_ID => 12.5 ), $order->cart_taxes, 'Ordinary order recalculation retains its manual cart rates' );
 renewal_expect( array( 42 => 1.0, SST_RATE_ID => 1.5 ), $order->shipping_taxes, 'Ordinary order recalculation retains its manual shipping rates' );
+
+// DEV-10672: A custom renewal discount plugin hooked on wcs_renewal_order_created at
+// priority 999 (past the old priority 100) runs before SST at PHP_INT_MAX, even when
+// the plugin calls calculate_totals( true ) which wipes WC taxes. Only 1 lookup runs.
+$discounted_quote = array( 4.0, 2.5, 1.5 );
+$renewal = renewal_fixture( $subscription, array( $discounted_quote ) );
+$renewal->id = 435601;
+$renewal->dynamic_packages = true;
+$renewal->allow_native_tax_recalc = true;
+$discount_at_999 = static function ( $order ) {
+	if ( 435601 === $order->get_id() ) {
+		$order->items[101]->total = 40.0;
+		$order->calculate_totals( true );
+	}
+	return $order;
+};
+add_filter( 'wcs_renewal_order_created', $discount_at_999, 999, 1 );
+run_renewal( $renewal, $subscription, 1, 'Custom discount plugin at priority 999 runs before SST with single lookup' );
+renewal_expect( 40.0, (float) Renewal_Test_Lookup::$requests[0]->getCartItems()[0]->getPrice(), 'TaxCloud quoted the discounted $40 item price' );
+renewal_expect( 8.0, $renewal->get_total_tax(), 'Discounted renewal receives TaxCloud tax after plugin calculate_totals(true)' );
+renewal_expect( 83.0, $renewal->total, 'Discounted renewal total equals $40 + $25 + $10 + $8 tax' );
+renewal_expect( true, ( new SST_Order( $renewal, true ) )->has_valid_renewal_quote(), 'Saved fingerprint matches discounted renewal' );
+
+// DEV-10672: A plugin running AFTER SST (same PHP_INT_MAX priority or later hook) that
+// discounts the renewal and calls calculate_totals( true ) triggers immediate TaxCloud
+// re-quoting via woocommerce_order_after_calculate_totals instead of leaving $0 tax.
+$renewal = renewal_fixture( $subscription, array( $quote, $discounted_quote ) );
+$renewal->id = 435602;
+$renewal->dynamic_packages = true;
+$renewal->allow_native_tax_recalc = true;
+$late_discount = static function ( $order ) {
+	if ( 435602 === $order->get_id() ) {
+		$order->items[101]->total = 40.0;
+		$order->calculate_totals( true );
+	}
+	return $order;
+};
+add_filter( 'wcs_renewal_order_created', $late_discount, PHP_INT_MAX, 1 );
+run_renewal( $renewal, $subscription, 2, 'Late discount plugin after SST at PHP_INT_MAX re-quotes automatically' );
+renewal_expect( 40.0, (float) Renewal_Test_Lookup::$requests[1]->getCartItems()[0]->getPrice(), 'Re-quote sends updated $40 discounted price' );
+renewal_expect( 8.0, $renewal->get_total_tax(), 'Re-quote restores TaxCloud tax after WC native tax wipe' );
+renewal_expect( 83.0, $renewal->total, 'Late-discounted renewal total includes fresh TaxCloud tax' );
+
+// DEV-10672: A plugin that modifies the renewal between prepare_renewal (priority 1) and
+// gateway payment (priority 10) WITHOUT calculate_totals( true ) (e.g., calculate_totals( false )
+// even on a $0-tax quote) is caught at priority 9 before gateway dispatch.
+$renewal = renewal_fixture( $subscription, array( array( 0.0, 0.0, 0.0 ), $discounted_quote ) );
+$renewal->id = 435603;
+$renewal->dynamic_packages = true;
+run_renewal( $renewal, $subscription, 1, 'Initial $0 renewal quote before scheduled payment' );
+$subscription->last_renewal = $renewal;
+$GLOBALS['test_subscriptions'][ $subscription->get_id() ] = $subscription;
+
+// Unmodified renewal incurs zero extra lookups at priority 9.
+do_action( 'woocommerce_scheduled_subscription_payment', $subscription->get_id() );
+renewal_expect( 1, Renewal_Test_Lookup::$calls, 'Unmodified renewal skips redundant pre-payment lookup' );
+
+// Post-creation price mutation without calculate_totals(true) invalidates fingerprint and re-quotes before payment.
+$renewal->items[101]->total = 40.0;
+$renewal->calculate_totals( false );
+renewal_expect( false, ( new SST_Order( $renewal, true ) )->has_valid_renewal_quote(), 'Post-quote price change invalidates saved renewal fingerprint even when tax is $0' );
+do_action( 'woocommerce_scheduled_subscription_payment', $subscription->get_id() );
+renewal_expect( 2, Renewal_Test_Lookup::$calls, 'Pre-payment guard re-quotes mutated renewal before gateway runs' );
+renewal_expect( 40.0, (float) Renewal_Test_Lookup::$requests[1]->getCartItems()[0]->getPrice(), 'Pre-payment re-quote sends discounted $40 price' );
+renewal_expect( 8.0, $renewal->get_total_tax(), 'Pre-payment re-quote applies fresh TaxCloud tax' );
+renewal_expect( 83.0, $renewal->total, 'Pre-payment re-quote updates payable total before gateway runs' );
+
+// If pre-payment re-quoting fails during scheduled payment, hold the order and throw to stop gateway dispatch.
+$renewal = renewal_fixture( $subscription, array( $quote, $error ) );
+$renewal->id = 435604;
+$renewal->dynamic_packages = true;
+run_renewal( $renewal, $subscription, 1, 'Initial renewal before failed pre-payment re-quote' );
+$renewal->items[101]->total = 40.0;
+$renewal->calculate_totals( false );
+$subscription->last_renewal = $renewal;
+try {
+	do_action( 'woocommerce_scheduled_subscription_payment', $subscription->get_id() );
+	throw new LogicException( 'Failed pre-payment re-quote reached gateway dispatch' );
+} catch ( RuntimeException $ex ) {
+	renewal_expect( 'on-hold', $renewal->status, 'Failed pre-payment re-quote puts renewal on hold' );
+	renewal_expect( '', $renewal->get_meta( '_wootax_renewal_quote_hash' ), 'Failed pre-payment re-quote clears stale quote hash' );
+}
+
+// Paid renewals and checkout/store-api orders are never re-quoted by calculate_totals(true).
+$paid_renewal = renewal_fixture( $subscription, array( $quote ) );
+$paid_renewal->id = 435605;
+$paid_renewal->meta['_wootax_status'] = 'pending';
+$paid_renewal->paid = true;
+$paid_renewal->allow_native_tax_recalc = true;
+$paid_renewal->calculate_totals( true );
+renewal_expect( 0, Renewal_Test_Lookup::$calls, 'Paid renewal ignores calculate_totals(true)' );
+
+$store_api_order = renewal_fixture( $subscription, array( $quote ) );
+$store_api_order->id = 435606;
+$store_api_order->meta['_wootax_status'] = 'pending';
+$store_api_order->created_via = 'store-api';
+$store_api_order->allow_native_tax_recalc = true;
+$store_api_order->calculate_totals( true );
+renewal_expect( 0, Renewal_Test_Lookup::$calls, 'Store API checkout order ignores renewal after_calculate_totals hook' );
+
+// Copied renewal metadata excludes the parent order's renewal quote hash.
+$copied_meta = apply_filters( 'wc_subscriptions_renewal_order_data', array(
+	'_sst_shipping_address_verification' => array( 'status' => 'verified' ),
+	'_wootax_renewal_quote_hash'         => 'stale-parent-hash',
+	'keep_me'                            => 'yes',
+) );
+renewal_expect( array( 'keep_me' => 'yes' ), $copied_meta, 'Renewal metadata copy strips address verification and quote hash' );
+
+// One-time-shipping renewal packages use the order's customer ID, not get_current_user_id().
+$GLOBALS['current_user_id'] = 99999;
+WC_Subscriptions_Product::$one_time_shipping = true;
+$one_time_order = renewal_fixture( $subscription, array() );
+$one_time_order->user_id = 29207;
+$no_ship_packages = apply_filters( 'wootax_order_packages_before_split', array(), $one_time_order );
+renewal_expect( 1, count( $no_ship_packages ), 'One-time-shipping renewal creates a no-ship package' );
+renewal_expect( 29207, $no_ship_packages[0]['user']['ID'], 'No-ship renewal package preserves order customer ID over current user' );
+WC_Subscriptions_Product::$one_time_shipping = false;
+$GLOBALS['current_user_id'] = 0;
 
 echo "Subscription renewal tax regression checks passed ($assertions assertions).\n";
