@@ -81,6 +81,10 @@ add_filter( 'option_woocommerce_wootax_settings', function( $settings ) {
       'State' => 'MN', 'Zip5' => '55401', 'Zip4' => '' ) ) ),
     'default_origin_addresses' => array( 'cypress-origin' ),
   ) );
+  if ( ! empty( $context['coTax'] ) ) {
+    $settings['show_exempt'] = 'true';
+    unset( $settings['exempt_roles'], $settings['excise_exempt_roles'] );
+  }
   if ( ! empty( $context['adminExemptionProductId'] ) ) {
     $settings['addresses'][] = wp_json_encode( array( 'ID' => 'cypress-fl-origin', 'Default' => false,
       'Address1' => '200 Cypress St', 'Address2' => '', 'City' => 'Tavares', 'State' => 'FL', 'Zip5' => '32778', 'Zip4' => '' ) );

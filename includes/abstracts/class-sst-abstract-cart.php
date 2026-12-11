@@ -1418,11 +1418,16 @@ abstract class SST_Abstract_Cart {
 			return 0;
 		}
 
+		$user_id = $this instanceof SST_Order ? $this->get_customer_id() : get_current_user_id();
+		$user    = $user_id ? get_user_by( 'id', $user_id ) : false;
+		if ( $user && array_intersect( (array) $user->roles, (array) SST_Settings::get( 'excise_exempt_roles', array() ) ) ) {
+			return 0;
+		}
+
 		$certificate = $this->get_certificate();
 		if ( $certificate instanceof \TaxCloud_V3\Model\Exemption ) {
 			$certificate = new \TaxCloud\ExemptionCertificateBase( $certificate->getCertificateID() );
 		}
-		$user_id = $this instanceof SST_Order ? $this->get_customer_id() : get_current_user_id();
 		if ( SST_Certificates::certificate_covers_state( $certificate, $state, $user_id ) ) {
 			return 0;
 		}
