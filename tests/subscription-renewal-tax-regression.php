@@ -262,6 +262,7 @@ class WC_Order {
 	}
 
 	public function calculate_totals( $and_taxes = true ) {
+		do_action( 'woocommerce_order_before_calculate_totals', $and_taxes, $this );
 		if ( $and_taxes ) {
 			if ( ! $this->allow_native_tax_recalc ) {
 				throw new RuntimeException( 'The renewal must use the taxes already on its items.' );
@@ -548,6 +549,37 @@ renewal_expect( 8.0, $renewal->get_total_tax(), 'Discounted renewal receives Tax
 renewal_expect( 83.0, $renewal->total, 'Discounted renewal total equals $40 + $25 + $10 + $8 tax' );
 renewal_expect( true, ( new SST_Order( $renewal, true ) )->has_valid_renewal_quote(), 'Saved fingerprint matches discounted renewal' );
 
+// A pricing callback can change a line in SST's own calculate_totals(false) pass.
+add_action( 'woocommerce_order_before_calculate_totals', static function ( $and_taxes, $order ) {
+	if ( ! $and_taxes && 435700 === $order->get_id() ) {
+		$order->items[101]->total = 40.0;
+	}
+}, 10, 2 );
+$renewal = renewal_fixture( $subscription, array( $quote, $discounted_quote ) );
+$renewal->id = 435700;
+$renewal->dynamic_packages = true;
+$scheduled_payment = true;
+try {
+	run_renewal( $renewal, $subscription, 2, 'Scheduled renewal discounted in the totals hook' );
+} finally {
+	$scheduled_payment = false;
+}
+renewal_expect( 40.0, (float) Renewal_Test_Lookup::$requests[1]->getCartItems()[0]->getPrice(), 'Retry quotes the discounted $40 item' );
+renewal_expect( 8.0, $renewal->get_total_tax(), 'The discounted renewal uses the new quote tax' );
+renewal_expect( 83.0, $renewal->total, 'The gateway total uses the discounted price and tax' );
+renewal_expect( true, ( new SST_Order( $renewal, true ) )->has_valid_renewal_quote(), 'The final quote matches the discounted order' );
+
+add_action( 'woocommerce_order_before_calculate_totals', static function ( $and_taxes, $order ) {
+	if ( ! $and_taxes && 435701 === $order->get_id() ) {
+		$order->items[101]->total -= 10.0;
+	}
+}, 10, 2 );
+$renewal = renewal_fixture( $subscription, array( $quote, array( 9.0, 2.5, 1.5 ) ) );
+$renewal->id = 435701;
+$renewal->dynamic_packages = true;
+run_renewal( $renewal, $subscription, 2, 'Renewal with pricing that keeps changing stops after one retry', true );
+renewal_expect( array(), ( new SST_Order( $renewal, true ) )->get_packages(), 'A quote for unstable pricing is discarded before capture' );
+
 // DEV-10672: A plugin running AFTER SST (same PHP_INT_MAX priority or later hook) that
 // discounts the renewal and calls calculate_totals( true ) triggers immediate TaxCloud
 // re-quoting via woocommerce_order_after_calculate_totals instead of leaving $0 tax.
@@ -625,13 +657,14 @@ $store_api_order->allow_native_tax_recalc = true;
 $store_api_order->calculate_totals( true );
 renewal_expect( 0, Renewal_Test_Lookup::$calls, 'Store API checkout order ignores renewal after_calculate_totals hook' );
 
-// Copied renewal metadata excludes the parent order's renewal quote hash.
+// Copied renewal metadata excludes the parent order's renewal fingerprints.
 $copied_meta = apply_filters( 'wc_subscriptions_renewal_order_data', array(
 	'_sst_shipping_address_verification' => array( 'status' => 'verified' ),
-	'_wootax_renewal_quote_hash'         => 'stale-parent-hash',
-	'keep_me'                            => 'yes',
+	'_wootax_renewal_quote_hash'          => 'stale-parent-hash',
+	'_wootax_renewal_capture_hash'        => 'stale-parent-capture-hash',
+	'keep_me'                             => 'yes',
 ) );
-renewal_expect( array( 'keep_me' => 'yes' ), $copied_meta, 'Renewal metadata copy strips address verification and quote hash' );
+renewal_expect( array( 'keep_me' => 'yes' ), $copied_meta, 'Renewal metadata copy strips address verification and fingerprints' );
 
 // One-time-shipping renewal packages use the order's customer ID, not get_current_user_id().
 $GLOBALS['current_user_id'] = 99999;

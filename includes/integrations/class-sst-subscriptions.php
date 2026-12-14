@@ -78,16 +78,17 @@ class SST_Subscriptions {
 	}
 
 	/**
-	 * Keep verification results and note history on the order that recorded them.
+	 * Keep verification results, note history, and quote fingerprints on the original order.
 	 *
 	 * @param array $data Order data WooCommerce Subscriptions is about to copy.
-	 * @return array Data without the original order's address verification metadata.
+	 * @return array Data without the original order's verification and quote metadata.
 	 */
 	public function exclude_address_verification_meta( $data ) {
 		unset(
 			$data['_sst_shipping_address_verification'],
 			$data['_sst_shipping_address_verification_notes'],
-			$data['_wootax_renewal_quote_hash']
+			$data['_wootax_renewal_quote_hash'],
+			$data['_wootax_renewal_capture_hash']
 		);
 		return $data;
 	}

@@ -46,6 +46,7 @@ class SST_Order extends SST_Abstract_Cart {
 		'single_purchase_cert' => null,
 		'status'               => 'pending',
 		'renewal_quote_hash'   => '',
+		'renewal_capture_hash' => '',
 	);
 
 	/**
@@ -134,18 +135,28 @@ class SST_Order extends SST_Abstract_Cart {
 	 * @throws RuntimeException When an applicable real-time quote is incomplete.
 	 */
 	public function calculate_renewal_totals() {
-		$this->set_packages( array() );
-		$calculated  = $this->calculate_taxes();
-		$packages    = $this->get_packages();
-		$fingerprint = ( $calculated && $this->has_capturable_packages( $packages ) )
-			? $this->get_renewal_order_fingerprint()
-			: '';
-		if ( '' !== $fingerprint ) {
-			$this->update_meta( 'renewal_quote_hash', $fingerprint );
-		}
-		$this->order->calculate_totals( false );
+		$requires_quote = $this->is_integration_active() && 'data_mover' !== sst_integration_mode();
+		for ( $attempt = 0; $attempt < 2; ++$attempt ) {
+			$this->set_packages( array() );
+			$calculated  = $this->calculate_taxes();
+			$packages    = $this->get_packages();
+			$fingerprint = ( $requires_quote && $calculated && $this->has_capturable_packages( $packages ) )
+				? $this->get_renewal_order_fingerprint()
+				: '';
+			if ( '' !== $fingerprint ) {
+				$this->update_meta( 'renewal_quote_hash', $fingerprint );
+				$this->update_meta( 'renewal_capture_hash', $this->get_renewal_order_fingerprint( true ) );
+			}
+			$this->order->calculate_totals( false );
 
-		if ( ! $this->is_integration_active() || 'data_mover' === sst_integration_mode() ) {
+			// Totals hooks can apply discounts even with WooCommerce taxes turned off.
+			$inputs_changed = '' !== $fingerprint && ! hash_equals( $fingerprint, $this->get_renewal_order_fingerprint() );
+			if ( ! $inputs_changed ) {
+				break;
+			}
+		}
+
+		if ( ! $requires_quote ) {
 			return;
 		}
 
@@ -154,9 +165,9 @@ class SST_Order extends SST_Abstract_Cart {
 			return;
 		}
 
-		if ( ! $calculated || ! $this->renewal_quote_matches_order( $packages ) ) {
+		if ( ! $calculated || $inputs_changed || ! $this->renewal_quote_matches_order( $packages ) ) {
 			if ( '' !== $fingerprint ) {
-				$this->update_meta( 'renewal_quote_hash', '' );
+				$this->set_packages( array() );
 				if ( method_exists( $this->order, 'save' ) ) {
 					$this->order->save();
 				}
@@ -185,15 +196,22 @@ class SST_Order extends SST_Abstract_Cart {
 		return $this->renewal_quote_matches_order( $packages );
 	}
 
-	/** Check every saved quote line, including valid zero amounts, against the payable order. */
-	private function renewal_quote_matches_order( $packages ) {
+	/**
+	 * Check every saved quote line, including valid zero amounts, against the order.
+	 *
+	 * @param array $packages      Saved TaxCloud quote packages.
+	 * @param bool  $paid_capture  Whether the saved quote is being captured for a paid sale.
+	 * @return bool
+	 */
+	private function renewal_quote_matches_order( $packages, $paid_capture = false ) {
 		if ( ! $this->has_capturable_packages( $packages ) ) {
 			return false;
 		}
 
-		$saved_hash = (string) $this->get_meta( 'renewal_quote_hash' );
+		$capture_hash = $paid_capture ? (string) $this->get_meta( 'renewal_capture_hash' ) : '';
+		$saved_hash   = '' !== $capture_hash ? $capture_hash : (string) $this->get_meta( 'renewal_quote_hash' );
 		if ( '' !== $saved_hash ) {
-			$current_hash = $this->get_renewal_order_fingerprint();
+			$current_hash = $this->get_renewal_order_fingerprint( '' !== $capture_hash );
 			if ( '' !== $current_hash && ! hash_equals( $saved_hash, $current_hash ) ) {
 				return false;
 			}
@@ -233,9 +251,10 @@ class SST_Order extends SST_Abstract_Cart {
 	 * Detects post-quote price, quantity, shipping, fee, address, or exemption mutations
 	 * even when tax remains $0 or the caller invokes calculate_totals( false ).
 	 *
+	 * @param bool $paid_capture Whether to omit inputs that can change without affecting the paid sale.
 	 * @return string Empty string when order items cannot be inspected.
 	 */
-	private function get_renewal_order_fingerprint() {
+	private function get_renewal_order_fingerprint( $paid_capture = false ) {
 		if ( ! method_exists( $this->order, 'get_items' ) ) {
 			return '';
 		}
@@ -268,7 +287,8 @@ class SST_Order extends SST_Abstract_Cart {
 				$entry['product_id']   = method_exists( $item, 'get_product_id' ) ? (int) $item->get_product_id() : 0;
 				$entry['variation_id'] = method_exists( $item, 'get_variation_id' ) ? (int) $item->get_variation_id() : 0;
 				$entry['quantity']     = rtrim( rtrim( number_format( 0.0 === $raw_qty ? 0.0 : $raw_qty, 6, '.', '' ), '0' ), '.' );
-				if ( method_exists( $item, 'get_tax_status' ) ) {
+				// WooCommerce reads a product line's tax status from the current catalog.
+				if ( ! $paid_capture && method_exists( $item, 'get_tax_status' ) ) {
 					$entry['tax_status'] = (string) $item->get_tax_status();
 				}
 			} elseif ( 'shipping' === $type ) {
@@ -314,6 +334,18 @@ class SST_Order extends SST_Abstract_Cart {
 			);
 			foreach ( $billing_methods as $method ) {
 				$addresses[ $method ] = method_exists( $this->order, $method ) ? (string) $this->order->{$method}() : '';
+			}
+		}
+
+		if ( $paid_capture ) {
+			foreach ( array( 'get_shipping', 'get_billing' ) as $prefix ) {
+				$street_key = $prefix . '_address_1';
+				$street     = trim( $addresses[ $street_key ] ?? '' );
+				if ( '' !== $street ) {
+					// Unit details and street formatting can be corrected after payment.
+					$addresses[ $street_key ] = strtolower( preg_replace( '/\s+/', ' ', $street ) );
+					unset( $addresses[ $prefix . '_address_2' ] );
+				}
 			}
 		}
 
@@ -441,9 +473,11 @@ class SST_Order extends SST_Abstract_Cart {
 		$this->update_meta( 'packages', $packages );
 		// Replacing packages outside calculate_renewal_totals() (e.g. a customer
 		// paying an existing renewal order via Checkout) must not leave a stale
-		// pre-checkout renewal quote hash behind.
-		if ( '' !== (string) $this->get_meta( 'renewal_quote_hash' ) ) {
-			$this->update_meta( 'renewal_quote_hash', '' );
+		// pre-checkout renewal fingerprints behind.
+		foreach ( array( 'renewal_quote_hash', 'renewal_capture_hash' ) as $key ) {
+			if ( '' !== (string) $this->get_meta( $key ) ) {
+				$this->update_meta( $key, '' );
+			}
 		}
 	}
 
@@ -1116,7 +1150,11 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		$packages = $this->get_packages();
-		if ( function_exists( 'wcs_order_contains_renewal' ) && wcs_order_contains_renewal( $order ) && ! $this->renewal_quote_matches_order( $packages ) ) {
+		if (
+			function_exists( 'wcs_order_contains_renewal' )
+			&& wcs_order_contains_renewal( $order )
+			&& ! $this->renewal_quote_matches_order( $packages, $order->is_paid() || $order->get_date_paid() )
+		) {
 			$message = __( 'TaxCloud capture skipped because the saved renewal quote is missing, incomplete, or differs from the WooCommerce order. Reconcile this order before reporting it.', 'simple-sales-tax' );
 			$order->add_order_note( $message );
 			$this->handle_error( $message );
