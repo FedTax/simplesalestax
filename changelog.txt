@@ -2,6 +2,15 @@ Changelog for Simple Sales Tax
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+- [8.4.25] - 2026-12-15 =
+
+Added:
+- [INT-1701] Add excise-only exemption role for Colorado firearm and ammunition excise tax (#498)
+
+Fixed:
+- [DEV-10804] Fix WooCommerce renewal tax mismatches and block capture after refunds (#497)
+
+
 - [8.4.24] - 2026-12-03 =
 
 Fixed:
