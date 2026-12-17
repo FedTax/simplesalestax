@@ -2,6 +2,16 @@
 
 Open **WooCommerce → Settings → Integration → TaxCloud for WooCommerce**.
 
+## Skip orders created before go-live
+
+Set **TaxCloud Go-Live Time (UTC)** under **Advanced Settings** when your
+connection goes live. Enter the exact UTC time in `YYYY-MM-DD HH:MM:SS` format.
+TaxCloud capture skips orders created before that time, even if they complete
+later. Orders created at or after the cutoff follow your normal capture
+settings. The cutoff applies to Real Time and Data Import, including manual
+capture. Leave it blank while testing and set it again when you switch to a
+different TaxCloud connection.
+
 ## WooCommerce Product Bundles
 
 TaxCloud uses the prices WooCommerce records on the bundle and its components.

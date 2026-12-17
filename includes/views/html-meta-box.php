@@ -30,6 +30,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 			<span class="description" id="sst-capture-help" style="display:block">
 				<?php if ( $args['capture_enabled'] ) : ?>
 					<?php esc_html_e( 'Save order changes before capturing.', 'simple-sales-tax' ); ?>
+				<?php elseif ( ! empty( $args['capture_date_error'] ) ) : ?>
+					<?php echo esc_html( $args['capture_date_error'] ); ?>
 				<?php else : ?>
 					<?php esc_html_e( 'Enable the TaxCloud integration and configure its API credentials to capture this order.', 'simple-sales-tax' ); ?>
 				<?php endif; ?>

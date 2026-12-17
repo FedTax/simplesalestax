@@ -844,7 +844,39 @@ class SST_Order extends SST_Abstract_Cart {
 	}
 
 	/**
-	 * Send AuthorizedWithCapture request to capture order in TaxCloud.
+	 * Explain why the order cannot be captured under the connection's cutoff.
+	 *
+	 * @return string A message when capture is blocked, or an empty string.
+	 */
+	public function get_capture_date_error() {
+		$cutoff = SST_Settings::get( 'capture_go_live_at', '' );
+		if ( ! $cutoff ) {
+			return '';
+		}
+
+		$connection = SST_Settings::capture_connection_hash( $this->api_id, $this->api_key );
+		if ( $connection !== SST_Settings::get( 'capture_go_live_connection' ) ) {
+			return '';
+		}
+
+		$go_live = SST_Settings::parse_capture_go_live_at( $cutoff );
+		if ( null === $go_live ) {
+			return __( 'TaxCloud capture skipped because the connection has an invalid go-live time.', 'simple-sales-tax' );
+		}
+
+		$created = $this->order->get_date_created( 'edit' );
+		if ( ! $created instanceof DateTimeInterface ) {
+			return __( 'TaxCloud capture skipped because the order has no creation date.', 'simple-sales-tax' );
+		}
+		if ( $created->getTimestamp() < $go_live ) {
+			return __( 'TaxCloud capture skipped because the order was created before the connection went live.', 'simple-sales-tax' );
+		}
+
+		return '';
+	}
+
+	/**
+	 * Capture the order in TaxCloud.
 	 *
 	 * @return bool true on success, false on failure.
 	 *
@@ -924,6 +956,12 @@ class SST_Order extends SST_Abstract_Cart {
 			);
 			SST_Logger::order_log( $message, $order->get_id() );
 			$this->handle_error( $message );
+			return false;
+		}
+
+		$capture_date_error = $this->get_capture_date_error();
+		if ( '' !== $capture_date_error ) {
+			SST_Logger::order_log( $capture_date_error, $order->get_id() );
 			return false;
 		}
 
@@ -1580,7 +1618,7 @@ class SST_Order extends SST_Abstract_Cart {
 	 * @return bool Whether this order can be uploaded under the current settings.
 	 */
 	public function can_capture_data_import_order() {
-		return $this->is_data_import_capture_candidate() && $this->is_integration_active();
+		return $this->is_data_import_capture_candidate() && $this->is_integration_active() && '' === $this->get_capture_date_error();
 	}
 
 	/**
@@ -1621,6 +1659,10 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 			if ( ! $this->is_integration_active() ) {
 				return new WP_Error( 'sst_capture_unavailable', __( 'Enable the TaxCloud integration and configure its API credentials to capture this order.', 'simple-sales-tax' ) );
+			}
+			$capture_date_error = $this->get_capture_date_error();
+			if ( '' !== $capture_date_error ) {
+				return new WP_Error( 'sst_capture_unavailable', $capture_date_error );
 			}
 			if ( ! apply_filters( 'sst_should_capture_order', true, $this->order, $this ) ) {
 				return new WP_Error( 'sst_capture_unavailable', __( 'TaxCloud capture was skipped by a store customization.', 'simple-sales-tax' ) );

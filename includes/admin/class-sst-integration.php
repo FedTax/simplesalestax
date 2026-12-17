@@ -35,6 +35,7 @@ class SST_Integration extends WC_Integration {
 
 		// Register action hooks.
 		add_filter( 'woocommerce_settings_api_sanitized_fields_' . $this->id, array( $this, 'preserve_data_import_disabled_settings' ) );
+		add_filter( 'woocommerce_settings_api_sanitized_fields_' . $this->id, array( $this, 'save_capture_go_live_connection' ) );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'process_admin_options' ) );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'refresh_origin_address_list' ), 15 );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'update_data_mover_settings' ), 20 );
@@ -49,6 +50,54 @@ class SST_Integration extends WC_Integration {
 	 */
 	public function init_form_fields() {
 		$this->form_fields = SST_Settings::get_form_fields();
+	}
+
+	/**
+	 * Validate the optional go-live time before WooCommerce saves it.
+	 *
+	 * @param string     $key   Settings field key.
+	 * @param mixed|null $value Submitted value.
+	 * @return string
+	 * @throws Exception If the cutoff is invalid.
+	 */
+	public function validate_capture_go_live_at_field( $key, $value ) {
+		if ( null === $value ) {
+			return $this->get_option( $key );
+		}
+		if ( is_string( $value ) ) {
+			$value = trim( wp_unslash( $value ) );
+			if ( '' === $value || null !== SST_Settings::parse_capture_go_live_at( $value ) ) {
+				return $value;
+			}
+		}
+
+		throw new Exception( __( 'Enter a valid TaxCloud go-live time in UTC using YYYY-MM-DD HH:MM:SS.', 'simple-sales-tax' ) );
+	}
+
+	/**
+	 * Bind the cutoff to the saved credentials and discard it when switching
+	 * connections without entering a new cutoff.
+	 *
+	 * @param array $settings Sanitized WooCommerce settings.
+	 * @return array
+	 */
+	public function save_capture_go_live_connection( $settings ) {
+		$cutoff = $settings['capture_go_live_at'] ?? '';
+		if ( '' === $cutoff ) {
+			unset( $settings['capture_go_live_connection'] );
+			return $settings;
+		}
+
+		$current    = get_option( $this->get_option_key(), array() );
+		$connection = SST_Settings::capture_connection_hash( $settings['tc_id'] ?? '', $settings['tc_key'] ?? '' );
+		if ( $connection !== ( $current['capture_go_live_connection'] ?? '' ) && $cutoff === ( $current['capture_go_live_at'] ?? '' ) ) {
+			$settings['capture_go_live_at'] = '';
+			unset( $settings['capture_go_live_connection'] );
+			return $settings;
+		}
+
+		$settings['capture_go_live_connection'] = $connection;
+		return $settings;
 	}
 
 	/**

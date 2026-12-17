@@ -57,6 +57,8 @@ class SST_Settings {
 		'require_verified_shipping_address' => 'no',
 		'disable_virtual_split'          => '',
 		'capture_orders_in_taxcloud'     => 'yes',
+		'capture_go_live_at'             => '',
+		'capture_go_live_connection'     => '',
 		'tax_based_on'                   => 'item-price',
 		'api_version'                    => 'v1',
 		'enable_taxcloud_rate_limit'     => 'no',
@@ -493,6 +495,13 @@ class SST_Settings {
 					'both'             => __( 'Both Processing + Completed', 'simple-sales-tax' ),
 				),
 			),
+			'capture_go_live_at'          => array(
+				'title'       => __( 'TaxCloud Go-Live Time (UTC)', 'simple-sales-tax' ),
+				'type'        => 'text',
+				'default'     => '',
+				'placeholder' => 'YYYY-MM-DD HH:MM:SS',
+				'description' => __( 'Enter when this TaxCloud connection went live, in UTC, to skip capture for orders created before that time. Leave this blank while testing.', 'simple-sales-tax' ),
+			),
 			'tax_based_on'                => array(
 				'title'       => __( 'Tax Based On', 'simple-sales-tax' ),
 				'type'        => 'select',
@@ -717,6 +726,33 @@ class SST_Settings {
 		}
 
 		return 'completed';
+	}
+
+	/**
+	 * Parse the capture cutoff in UTC, rejecting dates PHP would normalize.
+	 *
+	 * @param mixed $value Saved or submitted cutoff.
+	 * @return int|null UTC timestamp, or null if invalid.
+	 */
+	public static function parse_capture_go_live_at( $value ) {
+		if ( ! is_string( $value ) || ! preg_match( '/\A[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\z/', $value ) ) {
+			return null;
+		}
+
+		$date = DateTimeImmutable::createFromFormat( '!Y-m-d H:i:s', $value, new DateTimeZone( 'UTC' ) );
+		return $date && $date->format( 'Y-m-d H:i:s' ) === $value ? $date->getTimestamp() : null;
+	}
+
+	/**
+	 * Identify the credentials and API environment a capture cutoff belongs to.
+	 *
+	 * @param string $api_id  TaxCloud API Login ID.
+	 * @param string $api_key TaxCloud API Key.
+	 * @return string
+	 */
+	public static function capture_connection_hash( $api_id, $api_key ) {
+		$environment = defined( 'SST_TAXCLOUD_STAGING' ) && SST_TAXCLOUD_STAGING ? 'staging' : 'production';
+		return hash( 'sha256', $environment . "\0" . $api_id . "\0" . $api_key );
 	}
 
 	/**

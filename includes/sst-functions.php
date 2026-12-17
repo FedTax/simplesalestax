@@ -536,6 +536,7 @@ function sst_render_tax_meta_box( $order ) {
 			'can_manage_certificates' => $can_manage,
 			'capture_candidate'       => $capture_candidate,
 			'capture_enabled'         => $capture_candidate && $order->can_capture_data_import_order(),
+			'capture_date_error'      => $capture_candidate ? $order->get_capture_date_error() : '',
 		)
 	);
 	if ( $can_manage ) {

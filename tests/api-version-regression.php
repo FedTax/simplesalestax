@@ -80,6 +80,7 @@ namespace {
 			WC_Order::$fees = 1;
 			WC_Order::$status = 'completed';
 			WC_Order::$refunds = array();
+			WC_Order::$date_created = null;
 			WC_Order::$date_completed = null;
 			WC_Order::$city = 'Raleigh';
 			WC_Order::$fee_price = 5;
@@ -227,6 +228,7 @@ namespace {
 		public static $fees = 1;
 		public static $status = 'completed';
 		public static $refunds = array();
+		public static $date_created;
 		public static $date_completed;
 		public static $city = 'Raleigh';
 		public static $fee_price = 5;
@@ -268,7 +270,7 @@ namespace {
 		public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
 		public function update_meta_data( $key, $value ) { $this->meta[ $key ] = $value; }
 		public function get_date_completed() { return self::$date_completed; }
-		public function get_date_created() { return null; }
+		public function get_date_created( $context = 'view' ) { return self::$date_created; }
 		public function get_currency() { return 'USD'; }
 		public function get_total_refunded() { return 0; }
 		public function get_remaining_refund_amount() { return 10; }
@@ -647,6 +649,30 @@ namespace {
 		Routing_Http::$body = array();
 		expect_same( true, $order->do_refund( new Routing_Fee_Refund() ), 'Existing Data Import refund succeeds in both settings' );
 		assert_route( 'v3', '', '/tax/connections/test-connection/orders/refunds/42_0', 'Existing Data Import refunds remain V3' );
+	}
+
+	// Automatic and manual imports enforce the same creation-time cutoff.
+	foreach ( array( false, true ) as $manual ) {
+		foreach ( array( '2026-12-16T16:11:35Z' => false, '2026-12-16T16:11:37Z' => true ) as $created => $eligible ) {
+			Routing_Http::reset( 'v3' );
+			SST_Settings::set( 'data_mover', true );
+			SST_Settings::set( 'capture_go_live_at', '2026-12-16 16:11:36' );
+			SST_Settings::set( 'capture_go_live_connection', SST_Settings::capture_connection_hash( 'test-login', 'test-connection' ) );
+			Routing_Http::$import = true;
+			WC_Order::$date_created = new DateTimeImmutable( $created );
+			WC_Order::$date_completed = new DateTimeImmutable( '2026-12-16T16:15:00Z' );
+			$order = new Routing_Order( new WC_Order() );
+			$order->set_packages( array( $package ) );
+			$order->save_meta_data();
+			expect_same( $eligible, $order->can_capture_data_import_order(), 'Data Import button uses the creation-time cutoff' );
+			$result = $manual ? $order->capture_data_import_manually() : $order->do_capture();
+			expect_same( $eligible, true === $result, 'Data Import honors the cutoff for automatic and manual capture' );
+			if ( $manual && ! $eligible ) {
+				expect_same( 'sst_capture_unavailable', $result->get_error_code(), 'Manual pre-go-live capture reports ineligibility' );
+			}
+			expect_same( $eligible ? 'captured' : 'pending', $order->get_taxcloud_status(), 'Skipped Data Import stays pending' );
+			expect_same( $eligible ? array( 'GET', 'POST' ) : array(), array_column( Routing_Http::$v3, 0 ), 'Pre-go-live Data Import makes no API requests' );
+		}
 	}
 
 	// An imported order must carry the certificate that explains its zero tax.
@@ -1096,6 +1122,42 @@ namespace {
 				expect_same( ! $fail, $sst->do_refund( new Routing_Refund() ), 'Repeated partial refund success/failure returned' );
 				assert_route( $owner, 'Returned', '/tax/connections/test-connection/orders/refunds/42_0', 'Refund preserves package owner after switch' );
 				expect_same( $fail ? 1 : 0, count( $order->notes ), 'Failed refund leaves an actionable note for either API' );
+			}
+		}
+	}
+
+	// Completing a pre-go-live order must not capture it, even with a saved cart.
+	$cutoff = '2026-12-16 16:11:36';
+	expect_same( ( new DateTimeImmutable( '2026-12-16T16:11:36Z' ) )->getTimestamp(), SST_Settings::parse_capture_go_live_at( $cutoff ), 'The cutoff is parsed as UTC' );
+	expect_same( null, SST_Settings::parse_capture_go_live_at( '2026-02-30 16:11:36' ), 'Invalid dates are rejected instead of normalized' );
+	$cases = array(
+		'before'           => array( '2026-12-16T10:11:35-06:00', 'test-connection', false ),
+		'at'               => array( '2026-12-16T16:11:36Z', 'test-connection', true ),
+		'after'            => array( '2026-12-16T16:11:37Z', 'test-connection', true ),
+		'missing date'     => array( null, 'test-connection', false ),
+		'other connection' => array( '2026-12-16T16:11:35Z', 'another-connection', true ),
+	);
+	foreach ( array( 'v1', 'v3' ) as $version ) {
+		foreach ( $cases as $label => list( $created, $cutoff_connection, $eligible ) ) {
+			Routing_Http::reset( $version );
+			SST_Settings::set( 'capture_go_live_at', $cutoff );
+			SST_Settings::set( 'capture_go_live_connection', SST_Settings::capture_connection_hash( 'test-login', $cutoff_connection ) );
+			WC_Order::$date_created = $created ? new DateTimeImmutable( $created ) : null;
+			WC_Order::$date_completed = new DateTimeImmutable( '2026-12-16T16:15:00Z' );
+			$order = new WC_Order();
+			$sst = new SST_Order( $order );
+			$sst->set_packages( array( array(
+				'api_version' => $version,
+				'cart_id'     => 'go-live-cart',
+				'customer_id' => 42,
+				'cart_items'  => array( array( 'type' => 'shipping', 'id' => 'SHIPPING', 'itemId' => 'SHIPPING', 'tic' => 11010, 'price' => 10, 'qty' => 1 ) ),
+			) ) );
+			expect_same( $eligible, $controller->capture_order( $order->get_id(), $order ), "$version $label cutoff result" );
+			expect_same( $eligible ? 'captured' : 'pending', $sst->get_taxcloud_status(), "$version $label cutoff sync status" );
+			if ( $eligible ) {
+				assert_route( $version, 'AuthorizedWithCapture', '/tax/connections/test-connection/carts/orders', "$version $label sends capture" );
+			} else {
+				expect_same( array(), array_merge( Routing_Http::$v1, Routing_Http::$v3 ), "$version $label sends no capture" );
 			}
 		}
 	}
