@@ -90,11 +90,12 @@ class SST_Subscriptions {
 
 	/**
 	 * Only nested renewals need a depth check. A caught exception can leave
-	 * WordPress's hook stack unbalanced, so prefer the PHP call depth.
+	 * WordPress's hook stack unbalanced, so use the PHP call depth.
 	 */
 	private function renewal_filter_depth() {
 		if ( ! function_exists( 'debug_backtrace' ) ) {
-			return count( $GLOBALS['wp_current_filter'] ?? array() );
+			// Hosts can disable debug_backtrace(). Count frames without throwing or logging.
+			return count( ( new Exception() )->getTrace() );
 		}
 
 		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace, QITStandard.PHP.DebugCode.DebugFunctionFound -- Count frames without collecting order data.
