@@ -15,6 +15,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class SST_Subscriptions {
 
+	/** @var array Original orders for active renewal filters. */
+	private $original_renewal_orders = array();
+
 	/**
 	 * Renewal order IDs whose creation-time TaxCloud calculation has run in this request.
 	 *
@@ -45,6 +48,7 @@ class SST_Subscriptions {
 		add_filter( 'wc_subscriptions_subscription_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_renewal_order_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_resubscribe_order_data', array( $this, 'exclude_address_verification_meta' ) );
+		add_filter( 'wcs_renewal_order_created', array( $this, 'remember_renewal_order' ), PHP_INT_MIN );
 		add_filter( 'wcs_renewal_order_created', array( $this, 'recalc_taxes_for_renewal' ), PHP_INT_MAX, 2 );
 		add_action( 'woocommerce_order_after_calculate_totals', array( $this, 'recalc_taxes_after_renewal_totals' ), 20, 2 );
 		add_action( 'woocommerce_scheduled_subscription_payment', array( $this, 'ensure_renewal_taxes_before_payment' ), 9, 1 );
@@ -94,17 +98,59 @@ class SST_Subscriptions {
 	}
 
 	/**
+	 * Keep the same fallback as wcs_create_renewal_order() in case another
+	 * callback omits its return before our late tax calculation.
+	 */
+	public function remember_renewal_order( $renewal_order ) {
+		$this->original_renewal_orders[] = array(
+			'order' => $renewal_order,
+			'depth' => $this->original_renewal_orders ? $this->renewal_filter_depth() : 0,
+		);
+		return $renewal_order;
+	}
+
+	/**
+	 * Only nested renewals need a depth check. A caught exception can leave
+	 * WordPress's hook stack unbalanced, so use the PHP call depth.
+	 */
+	private function renewal_filter_depth() {
+		if ( ! function_exists( 'debug_backtrace' ) ) {
+			// Hosts can disable debug_backtrace(). Count frames without throwing or logging.
+			return count( ( new Exception() )->getTrace() );
+		}
+
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace, QITStandard.PHP.DebugCode.DebugFunctionFound -- Count frames without collecting order data.
+		return count( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ) );
+	}
+
+	/**
 	 * This function is executed when a new renewal order is created. It
 	 * recalculates the sales tax for the order to account for the fact
 	 * that the customer address (and tax rates) may have changed.
 	 *
-	 * @param WC_Order        $renewal_order The renewal order that was just created.
-	 * @param WC_Subscription $subscription  The subscription associated with the renewal order.
+	 * @param mixed               $renewal_order The filtered renewal order.
+	 * @param WC_Subscription|int $subscription  The subscription associated with the renewal order.
 	 *
-	 * @return WC_Order
+	 * @return mixed Renewal order, or the filter value if no order was supplied.
 	 * @since 5.0
 	 */
 	public function recalc_taxes_for_renewal( $renewal_order, $subscription ) {
+		$original = array_pop( $this->original_renewal_orders );
+		if ( $this->original_renewal_orders ) {
+			// Discard nested renewals that threw before the final tax calculation.
+			$depth = $this->renewal_filter_depth();
+			while ( $original['depth'] > $depth ) {
+				$original = array_pop( $this->original_renewal_orders );
+			}
+		}
+
+		if ( ! $renewal_order instanceof WC_Order ) {
+			if ( ! $original || ! $original['order'] instanceof WC_Order ) {
+				return $renewal_order;
+			}
+			$renewal_order = $original['order'];
+		}
+
 		$order = new SST_Order( $renewal_order, true );
 
 		/* Reset status to ensure Lookup isn't blocked */

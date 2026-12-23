@@ -100,6 +100,7 @@ class WP_Error {
 class SST_Settings {
 	public static $settings = array();
 	public static function get( $key, $default = null ) { return self::$settings[ $key ] ?? $default; }
+	public static function get_capture_trigger() { return 'both'; }
 }
 
 class SST_Logger {
@@ -130,6 +131,11 @@ class Renewal_Test_Lookup {
 	public static $responses = array();
 	public static $calls = 0;
 	public static $requests = array();
+	public static $captures = array();
+
+	public function AuthorizedWithCapture( $request ) {
+		self::$captures[] = $request->getCartID();
+	}
 
 	public function Lookup( $request ) {
 		++self::$calls;
@@ -192,7 +198,11 @@ class WC_Order {
 	public $billing_country = '';
 	public $billing_postcode = '78701';
 	public $assign_ids_on_save = false;
-	public function get_total_tax() { return round( array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes ), wc_get_price_decimals() ); }
+	public function get_total_tax() {
+		// WooCommerce NumberUtil normalizes floating-point sums before rounding to cents.
+		$tax = array_sum( $this->cart_taxes ) + array_sum( $this->shipping_taxes );
+		return round( round( $tax, 6 ), wc_get_price_decimals() );
+	}
 	public function get_shipping_country() { return $this->shipping_country; }
 	public function get_shipping_address_1() { return '100 Fixture Way'; }
 	public function get_shipping_address_2() { return ''; }
@@ -233,6 +243,7 @@ class WC_Order {
 	}
 
 	public function get_id() { return $this->id; }
+	public function save() {}
 	public function get_total_refunded() { return 0; }
 	public function get_meta( $key ) { return $this->meta[ $key ] ?? ''; }
 	public function update_meta_data( $key, $value ) { $this->meta[ $key ] = $value; }
@@ -420,8 +431,21 @@ foreach ( array(
 	renewal_expect( 147.0, $renewal->total, "$label preserves gross total" );
 }
 
-// The scheduled action must stop before WCS can dispatch the gateway or auto-complete a zero total.
+// DEV-10907: extensions sometimes treat the WCS filter as an action and omit the return.
+$drop_order = static function ( $order ) {
+	$order->update_meta_data( 'extension_ran', true );
+};
+add_filter( 'wcs_renewal_order_created', $drop_order );
 $scheduled_payment = true;
+$renewal = renewal_fixture( $migrated, array( array( 7.00, 0, 0.44 ) ) );
+run_renewal( $renewal, $migrated, 1, 'Scheduled renewal after a missing filter return' );
+renewal_expect( true, $renewal->get_meta( 'extension_ran' ), 'Changes to the original order survive' );
+renewal_expect( 113.64, $renewal->total, 'Scheduled payment includes fresh tax after a missing return' );
+renewal_expect( true, ( new SST_Order( $renewal ) )->do_capture(), 'Recovered renewal captures successfully' );
+renewal_expect( false, ( new SST_Order( $renewal ) )->do_capture(), 'Duplicate capture trigger is ignored' );
+renewal_expect( array( 'fixture-cart' ), Renewal_Test_Lookup::$captures, 'Only the quoted cart was captured once' );
+
+// The scheduled action must stop before WCS can dispatch the gateway or auto-complete a zero total.
 $renewal = renewal_fixture( $subscription, array( $error ) );
 try {
 	apply_filters( 'wcs_renewal_order_created', $renewal, $subscription );
@@ -430,6 +454,7 @@ try {
 	renewal_expect( 'on-hold', $renewal->status, 'Failed scheduled renewal stays on hold' );
 }
 $scheduled_payment = false;
+unset( $filters['wcs_renewal_order_created'][10] );
 Renewal_Test_Lookup::$responses = array( $quote );
 ( new SST_Order( $renewal, true ) )->calculate_renewal_totals();
 renewal_expect( 149.0, $renewal->total, 'A successful recalculation repairs the existing renewal' );
@@ -484,6 +509,7 @@ unset( $GLOBALS['current_actions']['wp_ajax_wcs_health_check_tool_call'] );
 
 // Modal early renewal calls trigger_gateway_renewal_payment_hook() right after
 // wcs_create_renewal_order(); discard the uncharged order and abort before payment.
+add_filter( 'wcs_renewal_order_created', $drop_order );
 $GLOBALS['current_actions']['wp_loaded'] = true;
 $_GET['process_early_renewal'] = '1';
 $_GET['subscription_id'] = (string) $subscription->get_id();
@@ -519,6 +545,52 @@ run_renewal( $renewal, $subscription, 1, 'Unrelated subscription during wp_loade
 renewal_expect( false, $renewal->deleted, 'Unrelated subscription renewal is not deleted' );
 renewal_expect( null, $GLOBALS['redirected_to'], 'Unrelated subscription renewal does not redirect' );
 unset( $GLOBALS['current_actions']['wp_loaded'], $_GET['process_early_renewal'], $_GET['subscription_id'], $_GET['wcs_nonce'] );
+unset( $filters['wcs_renewal_order_created'][10] );
+
+// WCS also allows a filter to replace the renewal order before tax calculation.
+$original = renewal_fixture( $subscription, array() );
+$replacement = renewal_fixture( $migrated, array( array( 7.00, 0, 0.44 ) ) );
+add_filter( 'wcs_renewal_order_created', static function () use ( $replacement ) {
+	return $replacement;
+}, 50 );
+renewal_expect( $replacement, apply_filters( 'wcs_renewal_order_created', $original, $subscription ), 'Valid replacement order wins' );
+renewal_expect( 113.64, $replacement->total, 'Late calculation taxes the replacement' );
+renewal_expect( 'captured', $original->get_meta( '_wootax_status' ), 'Unused original order was untouched' );
+unset( $filters['wcs_renewal_order_created'][50] );
+
+// A callback can create another renewal before returning to the outer filter.
+$outer = renewal_fixture( $subscription, array() );
+$inner = renewal_fixture( $migrated, array( array( 7.00, 0, 0.44 ), $quote ) );
+add_filter( 'wcs_renewal_order_created', static function ( $order ) use ( $outer, $inner, $migrated ) {
+	if ( $order === $outer ) {
+		run_renewal( $inner, $migrated, 1, 'Nested renewal' );
+	}
+	return false;
+} );
+run_renewal( $outer, $subscription, 2, 'Outer renewal' );
+renewal_expect( 113.64, $inner->total, 'Nested renewal keeps its own quote' );
+renewal_expect( 149.0, $outer->total, 'Outer renewal keeps its own quote' );
+unset( $filters['wcs_renewal_order_created'][10] );
+
+// An extension can retry the same subscription and catch an exception before the final tax calculation.
+$inner = renewal_fixture( $migrated, array() );
+$outer = renewal_fixture( $subscription, array( $quote ) );
+add_filter( 'wcs_renewal_order_created', static function ( $order, $subscription ) use ( $inner ) {
+	if ( $order === $inner ) {
+		throw new DomainException( 'Interrupted nested renewal' );
+	}
+	try {
+		apply_filters( 'wcs_renewal_order_created', $inner, $subscription );
+	} catch ( DomainException $ex ) {
+		return null;
+	}
+}, 10, 2 );
+run_renewal( $outer, $subscription, 1, 'Outer renewal after interrupted nested renewal' );
+renewal_expect( 149.0, $outer->total, 'Only the outer renewal gets the quote' );
+renewal_expect( 'captured', $inner->get_meta( '_wootax_status' ), 'Interrupted renewal stays untouched' );
+unset( $filters['wcs_renewal_order_created'][10] );
+
+renewal_expect( null, apply_filters( 'wcs_renewal_order_created', null, $subscription ), 'Missing order cannot reuse a previous renewal' );
 
 $order = renewal_fixture( $subscription, array( $quote ) );
 $order->meta['_wootax_status'] = 'pending';
@@ -548,6 +620,24 @@ renewal_expect( 40.0, (float) Renewal_Test_Lookup::$requests[0]->getCartItems()[
 renewal_expect( 8.0, $renewal->get_total_tax(), 'Discounted renewal receives TaxCloud tax after plugin calculate_totals(true)' );
 renewal_expect( 83.0, $renewal->total, 'Discounted renewal total equals $40 + $25 + $10 + $8 tax' );
 renewal_expect( true, ( new SST_Order( $renewal, true ) )->has_valid_renewal_quote(), 'Saved fingerprint matches discounted renewal' );
+
+// DEV-10907 + DEV-10672: a late discount callback changes the order but omits its return.
+$renewal = renewal_fixture( $subscription, array( $discounted_quote ) );
+$renewal->id = 435702;
+$renewal->dynamic_packages = true;
+$renewal->allow_native_tax_recalc = true;
+add_filter( 'wcs_renewal_order_created', static function ( $order ) {
+	$order->items[101]->total = 40.0;
+	$order->calculate_totals( true );
+}, 1000 );
+run_renewal( $renewal, $subscription, 1, 'Late discount without a filter return' );
+unset( $filters['wcs_renewal_order_created'][1000] );
+renewal_expect( 40.0, (float) Renewal_Test_Lookup::$requests[0]->getCartItems()[0]->getPrice(), 'Recovered order uses the discounted item price' );
+$subscription->last_renewal = $renewal;
+do_action( 'woocommerce_scheduled_subscription_payment', $subscription );
+renewal_expect( 83.0, $renewal->total, 'Recovered renewal includes the discount and tax before payment' );
+renewal_expect( 1, Renewal_Test_Lookup::$calls, 'Pre-payment check reuses the recovered quote' );
+$subscription->last_renewal = null;
 
 // A pricing callback can change a line in SST's own calculate_totals(false) pass.
 add_action( 'woocommerce_order_before_calculate_totals', static function ( $and_taxes, $order ) {
