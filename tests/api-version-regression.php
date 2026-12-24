@@ -4,14 +4,20 @@
 namespace TaxCloud {
 	// Replace only the legacy network client; requests and plugin routing are real.
 	class Client {
-		public function __call( $method, $args ) {
-			\Routing_Http::$v1[] = array( $method, $args[0] );
-			if ( 'GetLocations' === $method ) {
-				if ( \Routing_Http::$fail ) {
-					throw new Exceptions\GetLocationsException( 'Location service unavailable.' );
-				}
-				return \Routing_Http::$locations;
+		// Keep the SDK's location decoder in the test. Only substitute the HTTP response.
+		protected function post( string $endpoint, \JsonSerializable $payload ) {
+			\Routing_Http::$v1[] = array( $endpoint, $payload );
+			if ( \Routing_Http::$fail ) {
+				throw new Exceptions\RequestException( 'Location service unavailable.' );
 			}
+			return \Routing_Http::$location_body ?? json_encode( array( 'ResponseType' => 3, 'Locations' => \Routing_Http::$locations ) );
+		}
+
+		public function __call( $method, $args ) {
+			if ( 'GetLocations' === $method ) {
+				return ( new Response\GetLocationsResponse( $this->post( $method, $args[0] ) ) )->getLocations();
+			}
+			\Routing_Http::$v1[] = array( $method, $args[0] );
 			if ( \Routing_Http::$fail ) {
 				throw new \RuntimeException( 'TaxCloud rejected the request.' );
 			}
@@ -59,6 +65,9 @@ namespace {
 		public static $body = array();
 		public static $options = array();
 		public static $locations = array();
+		public static $location_body;
+		public static $saving = false;
+		public static $overrides = array();
 		public static $transients = array();
 		public static $user_meta = array();
 		public static $assertions = 0;
@@ -72,7 +81,8 @@ namespace {
 
 		public static function reset( $version = null ) {
 			self::$v1 = self::$v3 = self::$transients = array();
-			self::$locations = WC_Admin_Settings::$errors = array();
+			self::$locations = self::$overrides = WC_Admin_Settings::$errors = array();
+			self::$location_body = null;
 			self::$user_meta = array();
 			SST_Rate_Limit::$count = 0;
 			self::$fail = false;
@@ -161,7 +171,11 @@ namespace {
 	function add_action() {}
 	function do_action() {}
 	function add_filter() {}
-	function apply_filters( $hook, $value ) { return 'sst_should_capture_order' === $hook ? Routing_Http::$capture_allowed : $value; }
+	function doing_action( $hook ) { return Routing_Http::$saving && 'woocommerce_update_options_integration_wootax' === $hook; }
+	function apply_filters( $hook, $value, $key = null ) {
+		if ( 'sst_get_option' === $hook ) { return Routing_Http::$overrides[ $key ] ?? $value; }
+		return 'sst_should_capture_order' === $hook ? Routing_Http::$capture_allowed : $value;
+	}
 	function did_action() { return 0; }
 	function get_option( $key, $default = null ) {
 		if ( 'wootax_version' === $key ) { return '8.4.25'; }
@@ -220,7 +234,7 @@ namespace {
 		public static function debug() {}
 		public static function order_log( $message, $order_id, $context = array() ) { Routing_Http::$logs[] = $context; }
 	}
-	class WC_Integration {}
+	class WC_Integration { public $id; }
 	class WC_Admin_Settings {
 		public static $errors = array();
 		public static function add_error( $message ) { self::$errors[] = $message; }
@@ -465,83 +479,96 @@ namespace {
 		expect_same( $value, sst_get_api_version(), 'Saved selection survives settings reload' );
 	}
 
-	// Exercise the post-save hook with in-memory options and a simulated GetLocations response.
+	// Simulate WooCommerce passing validated form fields to the filter before saving.
 	require $plugin_root . '/includes/admin/class-sst-integration.php';
 	$integration = new class extends SST_Integration {
-		public function __construct() {}
+		public function __construct() { $this->id = 'wootax'; }
+	};
+	$save_origins = function ( $fields = array() ) use ( $integration ) {
+		WC_Admin_Settings::$errors = array();
+		Routing_Http::$saving = true;
+		$pending = array_merge( Routing_Http::$options, $fields );
+		Routing_Http::$options = $integration->filter_origin_addresses( $pending );
+		Routing_Http::$saving = false;
+		SST_Settings::load_settings();
 	};
 	$first = new TaxCloud\Location( 11, '1 Main St', '', 'Raleigh', 'NC', '27601' );
 	$added = new TaxCloud\Location( 22, '2 State St', 'Unit 3', 'Madison', 'WI', '53703', '1234' );
 	foreach ( array( 'v3', 'v1' ) as $version ) {
 		Routing_Http::reset( $version );
-		SST_Settings::set( 'address_mismatch', false );
-		SST_Settings::set( 'addresses', array() );
+		Routing_Http::$options = array( 'api_version' => $version, 'address_mismatch' => false, 'addresses' => array() );
 		Routing_Http::$locations = array( $first );
-		$integration->refresh_origin_address_list();
-		assert_route( 'v1', 'GetLocations', '', "$version origin refresh uses the legacy location service" );
+		$save_origins( array( 'tc_id' => 'new-login', 'tc_key' => 'new-key' ) );
+		assert_route( 'v1', 'GetLocations', '', "$version settings use v1 GetLocations" );
+		expect_same( array( 'apiLoginID' => 'new-login', 'apiKey' => 'new-key' ), Routing_Http::$v1[0][1]->jsonSerialize(), 'First save uses submitted credentials' );
 		expect_same( array( 11 ), array_keys( SST_Addresses::get_origin_addresses() ), "$version fresh setup exposes the first origin" );
 		expect_same( null, SST_Addresses::get_default_address(), 'The merchant chooses the default' );
-		expect_same( 1, count( Routing_Http::$v1 ), 'Ordinary origin reads use saved addresses' );
+		$integration->filter_origin_addresses( Routing_Http::$options );
+		expect_same( 1, count( Routing_Http::$v1 ), 'Ordinary reads and unrelated option updates do not refresh origins' );
 
-		// WooCommerce writes the selection before the refresh callback reloads it.
-		Routing_Http::$options['default_origin_addresses'] = $integration->validate_default_origin_addresses_field( 'default_origin_addresses', array( '11' ) );
-		$integration->refresh_origin_address_list();
+		$selection = $integration->validate_default_origin_addresses_field( 'default_origin_addresses', array( '11' ) );
+		$save_origins( array( 'default_origin_addresses' => $selection ) );
 		Routing_Http::$locations = array( $added, new TaxCloud\Location( 11, '3 Main St', '', 'Raleigh', 'NC', '27601' ) );
-		$integration->refresh_origin_address_list();
-		SST_Settings::load_settings();
-		expect_same( array( 22, 11 ), array_keys( SST_Addresses::get_origin_addresses() ), "$version refresh includes the new location" );
-		expect_same( array( 11 ), array_keys( SST_Addresses::get_default_addresses() ), 'Reordering locations preserves the selected ID' );
+		$save_origins();
+		expect_same( array( 11, 22 ), array_keys( SST_Addresses::get_origin_addresses() ), "$version adds a location while preserving order" );
+		expect_same( array( 11 ), array_keys( SST_Addresses::get_default_addresses() ), 'The surviving default remains selected' );
 		expect_same( '3 Main St', SST_Addresses::get_default_address()->getAddress1(), 'Edited location updates in place' );
-		expect_same( '1234', SST_Addresses::get_address( 22 )->getZip4(), 'New location retains its ZIP extension' );
-		expect_same( $version, sst_get_api_version(), 'Location refresh leaves tax routing alone' );
-		Routing_Http::$locations = array( $first );
-		$refreshed = SST_Addresses::get_origin_addresses( true );
-		expect_same( array( 11 ), array_keys( $refreshed ), 'Forced reads return the current remote list' );
-		expect_same( true, $refreshed[11]->getDefault(), 'Forced reads preserve the saved default' );
-		expect_same( 2, count( SST_Addresses::get_origin_addresses() ), 'Forced reads do not persist locations' );
+		expect_same( '1234', SST_Addresses::get_address( 22 )->getZip4(), 'ZIP extension survives refresh' );
+		expect_same( $version, sst_get_api_version(), 'Origin refresh leaves tax routing alone' );
 
-		$saved = SST_Settings::get( 'addresses' );
+		$save_origins( array( 'default_origin_addresses' => array( '11', '22' ) ) );
+		expect_same( 11, SST_Addresses::get_default_address()->getID(), 'Pickup keeps the first default even when TaxCloud reorders locations' );
+		$saved = Routing_Http::$options;
+		Routing_Http::$locations = array( $first );
+		$forced = SST_Addresses::get_origin_addresses( true );
+		expect_same( array( 11 ), array_keys( $forced ), 'Forced reads return the latest list' );
+		expect_same( true, $forced[11]->getDefault(), 'Forced reads preserve matching defaults' );
+		expect_same( $saved, Routing_Http::$options, 'Forced reads never persist a partial list' );
+
+		$bad_zip = array_replace( $first->jsonSerialize(), array( 'Zip5' => 'X12345' ) );
+		foreach ( array(
+			'missing list' => '{"ResponseType":3}',
+			'null list'    => '{"ResponseType":3,"Locations":null}',
+			'bad row'      => '{"ResponseType":3,"Locations":[null]}',
+			'invalid ZIP'  => json_encode( array( 'ResponseType' => 3, 'Locations' => array( $added, $bad_zip ) ) ),
+			'duplicate ID' => json_encode( array( 'ResponseType' => 3, 'Locations' => array( $first, $first ) ) ),
+		) as $case => $body ) {
+			Routing_Http::$location_body = $body;
+			$save_origins();
+			expect_same( $saved, Routing_Http::$options, "$version $case keeps the last good origins and defaults" );
+			expect_same( 1, count( WC_Admin_Settings::$errors ), "$version $case shows a refresh error" );
+		}
+		Routing_Http::$location_body = null;
 		Routing_Http::$fail = true;
-		$integration->refresh_origin_address_list();
-		expect_same( $saved, SST_Settings::get( 'addresses' ), 'A failed refresh keeps the last good origins' );
-		expect_same( 1, count( WC_Admin_Settings::$errors ), 'The merchant can see the refresh failed' );
+		$save_origins();
+		expect_same( $saved, Routing_Http::$options, 'A failed refresh preserves cached origins' );
+		$save_origins( array( 'tc_key' => 'invalid' ) );
+		expect_same( $saved, Routing_Http::$options, 'Do not attach cached origins to unverified credentials' );
 		Routing_Http::$fail = false;
+
 		Routing_Http::$locations = array( $added );
-		$integration->refresh_origin_address_list();
-		expect_same( null, SST_Addresses::get_default_address(), 'A removed default is never silently replaced' );
-		expect_same( array(), SST_Settings::get( 'default_origin_addresses' ), 'Removed IDs are no longer selected' );
-		expect_same( 2, count( WC_Admin_Settings::$errors ), 'A missing default prompts the merchant to select a replacement' );
+		$save_origins();
+		expect_same( array( '22' ), SST_Settings::get( 'default_origin_addresses' ), 'Only removed defaults are dropped' );
+		Routing_Http::$locations = array( $first );
+		$save_origins();
+		expect_same( null, SST_Addresses::get_default_address(), 'A missing default is never silently replaced' );
+		expect_same( 1, count( WC_Admin_Settings::$errors ), 'A missing default prompts reselection' );
 		Routing_Http::$locations = array();
-		$integration->refresh_origin_address_list();
-		expect_same( array(), SST_Addresses::get_origin_addresses(), 'A successful empty response clears deleted locations' );
+		$save_origins();
+		expect_same( array(), SST_Addresses::get_origin_addresses(), 'A successful empty list clears removed locations' );
 	}
 
-	// Preview credentials before saving them, without using the store's connection or changing its defaults.
 	Routing_Http::reset( 'v3' );
 	Routing_Http::$locations = array( $first );
-	$before = Routing_Http::$options;
-	$preview = SST_Addresses::fetch_origin_addresses( 'pending-login', 'pending-key' );
-	expect_same( array( 'apiLoginID' => 'pending-login', 'apiKey' => 'pending-key' ), Routing_Http::$v1[0][1]->jsonSerialize(), 'Origin fetch uses the supplied v1 credentials' );
-	expect_same( false, $preview[11]->getDefault(), 'A preview does not choose defaults' );
-	expect_same( $before, Routing_Http::$options, 'A preview never writes settings' );
-	expect_same( true, is_wp_error( SST_Addresses::fetch_origin_addresses( '', 'pending-key' ) ), 'Missing credentials fail before a request' );
-	SST_Settings::set( 'address_mismatch', true );
-	$integration->refresh_origin_address_list();
-	expect_same( 1, count( Routing_Http::$v1 ), 'Unmapped legacy addresses prevent refresh' );
-
 	SST_Settings::set( 'address_mismatch', false );
 	SST_Settings::set( 'addresses', array() );
-	SST_Settings::set( 'default_origin_addresses', array( '11', '22' ) );
-	Routing_Http::$locations = array( $first, $added );
+	Routing_Http::$overrides = array( 'tc_id' => 'site-login', 'tc_key' => 'site-key' );
+	$save_origins( array( 'tc_id' => '', 'tc_key' => '' ) );
+	expect_same( array( 'apiLoginID' => 'site-login', 'apiKey' => 'site-key' ), Routing_Http::$v1[0][1]->jsonSerialize(), 'Respect filtered credentials' );
+	expect_same( '', Routing_Http::$options['tc_key'], 'Filtered credentials are not persisted' );
+	SST_Settings::set( 'address_mismatch', true );
 	$integration->refresh_origin_address_list();
-	expect_same( array( 11, 22 ), array_keys( SST_Addresses::get_default_addresses() ), 'Multiple selected origins survive refresh' );
-	Routing_Http::$locations = array( $first, $first );
-	$integration->refresh_origin_address_list();
-	expect_same( array( 11, 22 ), array_keys( SST_Addresses::get_default_addresses() ), 'Duplicate IDs cannot replace the last good list' );
-	Routing_Http::$options['tc_key'] = 'different-connection';
-	Routing_Http::$fail = true;
-	$integration->refresh_origin_address_list();
-	expect_same( array(), SST_Addresses::get_origin_addresses(), 'A failed connection change cannot reuse another store’s origins' );
+	expect_same( 1, count( Routing_Http::$v1 ), 'Unmapped legacy origins prevent refresh' );
 
 	// Saved origins may contain an empty ZIP+4. V3 rejects a trailing hyphen.
 	foreach ( array( 'v1', 'v3' ) as $version ) {

@@ -369,7 +369,7 @@ class SST_Addresses {
 				}
 			}
 
-			return $addresses;
+			return self::order_origin_addresses( $addresses, $saved_addresses );
 		}
 
 		$addresses = array();
@@ -390,6 +390,24 @@ class SST_Addresses {
 	}
 
 	/**
+	 * Preserve the fallback and pickup order while taking all address data from TaxCloud.
+	 *
+	 * @param SST_Origin_Address[] $addresses Fresh locations indexed by ID.
+	 * @param object[]             $saved     Decoded saved locations in their previous order.
+	 * @return SST_Origin_Address[]
+	 */
+	public static function order_origin_addresses( $addresses, $saved ) {
+		$ordered = array();
+		foreach ( $saved as $address ) {
+			if ( isset( $address->ID, $addresses[ $address->ID ] ) ) {
+				$ordered[ $address->ID ] = $addresses[ $address->ID ];
+			}
+		}
+
+		return $ordered + $addresses;
+	}
+
+	/**
 	 * Fetch origins without reading or saving settings. Both tax API modes use v1 GetLocations.
 	 *
 	 * @param string $api_id  TaxCloud v1 API ID.
@@ -401,9 +419,10 @@ class SST_Addresses {
 			return new WP_Error( 'sst_origin_credentials', __( 'Enter your TaxCloud API ID and API key to refresh shipping origins.', 'simple-sales-tax' ) );
 		}
 
+		require_once __DIR__ . '/class-sst-locations-client.php';
 		try {
 			$request   = new \TaxCloud\Request\GetLocations( $api_id, $api_key );
-			$locations = TaxCloud()->GetLocations( $request );
+			$locations = ( new SST_Locations_Client() )->GetLocations( $request );
 		} catch ( \TaxCloud\Exceptions\BaseException $ex ) {
 			SST_Logger::error( 'GetLocations failed: ' . get_class( $ex ) );
 			$locations = null;
