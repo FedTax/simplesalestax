@@ -251,7 +251,7 @@ class SST_Integration extends WC_Integration {
 									sprintf(
 										/* translators: %s: TaxCloud Locations page URL. */
 										__(
-											'Oops! It appears there are no addresses in your TaxCloud account. Please add at least one address on the <a href="%s" target="_blank" class="tc-locations-link">Locations</a> page in TaxCloud and then save your settings to refresh the address list.',
+											'No shipping origins are available. Check the <a href="%s" target="_blank" class="tc-locations-link">Locations</a> page in TaxCloud, then save your settings to refresh the address list.',
 											'simple-sales-tax'
 										),
 										esc_url( $locations_url )
@@ -434,23 +434,41 @@ class SST_Integration extends WC_Integration {
 		);
 
 		if ( ! $should_refresh_addresses ) {
-			return $result;
+			return;
 		}
 
-		// Reload settings so new API key is used.
+		// WooCommerce has saved the form, but SST_Settings still holds the previous connection.
+		$previous_id  = SST_Settings::get( 'tc_id' );
+		$previous_key = SST_Settings::get( 'tc_key' );
 		SST_Settings::load_settings();
 
-		// Refresh addresses.
-		$default_origins = SST_Settings::get( 'default_origin_addresses', array() );
-		$addresses       = SST_Addresses::get_origin_addresses( true );
+		$api_id    = SST_Settings::get( 'tc_id' );
+		$api_key   = SST_Settings::get( 'tc_key' );
+		$addresses = SST_Addresses::fetch_origin_addresses( $api_id, $api_key );
+		if ( is_wp_error( $addresses ) ) {
+			WC_Admin_Settings::add_error( $addresses->get_error_message() );
+			// Only reuse cached origins for the connection they came from.
+			$addresses = $previous_id === $api_id && $previous_key === $api_key
+				? SST_Addresses::get_origin_addresses()
+				: array();
+		}
 
+		$selected = (array) SST_Settings::get( 'default_origin_addresses', array() );
+		$defaults = array_values( array_intersect( $selected, array_keys( $addresses ) ) );
+		if ( $defaults !== $selected ) {
+			SST_Settings::set( 'default_origin_addresses', $defaults );
+			if ( empty( $defaults ) && ! empty( $addresses ) ) {
+				WC_Admin_Settings::add_error( __( 'Your selected shipping origins are no longer available. Select at least one origin and save again.', 'simple-sales-tax' ) );
+			}
+		}
+		$default_ids = array_fill_keys( $defaults, true );
 		foreach ( $addresses as $address ) {
-			$address->setDefault( in_array( $address->getID(), $default_origins ) );
+			$address->setDefault( isset( $default_ids[ $address->getID() ] ) );
 		}
 
 		SST_Settings::set(
 			'addresses',
-			array_map( 'json_encode', $addresses )
+			array_map( 'wp_json_encode', $addresses )
 		);
 	}
 
