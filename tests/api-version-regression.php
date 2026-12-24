@@ -7,7 +7,8 @@ namespace TaxCloud {
 		public function __call( $method, $args ) {
 			\Routing_Http::$v1[] = array( $method, $args[0] );
 			if ( \Routing_Http::$fail ) {
-				throw new \RuntimeException( 'TaxCloud rejected the request.' );
+				$echo = in_array( $method, array( 'Lookup', 'AuthorizedWithCapture', 'Returned' ), true ) ? json_encode( $args[0] ) : '';
+				throw new \RuntimeException( 'TaxCloud rejected the request.' . $echo );
 			}
 			if ( 'Lookup' === $method ) { return array( 'test-cart' => array( 0 => 1.0 ) ); }
 			if ( 'VerifyAddress' === $method ) { return new Address( '1 Main St', '', 'Raleigh', 'NC', '27601' ); }
@@ -114,7 +115,11 @@ namespace {
 						if ( 'lost' === self::$import_fault ) { return new WP_Error( 'timeout', 'Timed out after creating order' ); }
 						if ( 'malformed' === self::$import_fault ) { $body = array(); }
 					if ( 'missing-exemption' === self::$import_fault ) { unset( $body['exemption'] ); }
-					if ( 'taxed-exemption' === self::$import_fault ) { $body['lineItems'][0]['tax']['amount'] = 1.20; }
+					if ( 'taxed-exemption' === self::$import_fault ) {
+						$body['lineItems'][0]['tax']['amount'] = 1.20;
+						$body['lineItems'][0]['tax']['apiKey'] = 'old-secret';
+						$body['exemption']['access_token'] = 'test-token';
+					}
 					if ( in_array( self::$import_fault, array( 'missing-exemption', 'taxed-exemption' ), true ) ) {
 						self::$remote[ $body['orderId'] ] = $body;
 					}
@@ -122,9 +127,13 @@ namespace {
 				}
 				return array( 'response' => array( 'code' => $status ), 'body' => json_encode( $body ) );
 			}
+			$error = 'TaxCloud rejected the request.';
+			if ( self::$fail && preg_match( '#/(carts|refunds)(/|$)#', $path ) ) {
+				$error .= ' ' . $path . ' Authorization: Bearer test-token';
+			}
 			return array(
 				'response' => array( 'code' => self::$fail ? 503 : 200 ),
-				'body' => json_encode( self::$fail ? array( 'detail' => 'TaxCloud rejected the request.' ) : self::$body ),
+				'body' => json_encode( self::$fail ? array( 'detail' => $error ) : self::$body ),
 			);
 		}
 	}
@@ -203,10 +212,22 @@ namespace {
 		public $user_login = '';
 		public function __construct( $id ) { $this->ID = $id; }
 	}
-	class SST_Logger {
-		public static function add() {}
-		public static function debug() {}
-		public static function order_log( $message, $order_id, $context = array() ) { Routing_Http::$logs[] = $context; }
+	// Exercise the real plugin logger and inspect what reaches WooCommerce.
+	function wc_get_logger() {
+		return new class {
+			public function __call( $level, $args ) {
+				Routing_Http::$logs[] = array( 'level' => $level, 'message' => $args[0] ) + $args[1];
+			}
+		};
+	}
+	function check_logs( $operation, $diagnostics = array() ) {
+		// JSON invokes SDK serializers, while PHP serialization also sees protected fields.
+		$json = wp_json_encode( Routing_Http::$logs );
+		expect_same( true, is_string( $json ) && ! empty( Routing_Http::$logs ), "$operation produces readable logs" );
+		$contents = $json . serialize( Routing_Http::$logs ) . serialize( $diagnostics );
+		foreach ( array( 'test-login', 'test-connection', 'test-token', 'old-secret', 'apiLoginID', 'apiKey' ) as $secret ) {
+			expect_same( false, strpos( $contents, $secret ), "$operation keeps credentials out of logs, notices and notes" );
+		}
 	}
 	class SST_Rate_Limit {
 		public static $count = 0;
@@ -331,7 +352,7 @@ namespace {
 	// Optional snapshot mode compares the same legacy requests against an exported
 	// develop tree without checking out or running that branch on the store.
 	$plugin_root = getenv( 'SST_ROUTING_PLUGIN_ROOT' ) ?: dirname( __DIR__ );
-	foreach ( array( 'class-sst-settings.php', 'sst-functions.php', 'class-sst-certificates.php',
+	foreach ( array( 'class-sst-settings.php', 'class-sst-logger.php', 'sst-functions.php', 'class-sst-certificates.php',
 		'class-sst-origin-address.php', 'class-sst-addresses.php', 'class-sst-tic.php',
 		'abstracts/class-sst-abstract-cart.php', 'class-sst-order.php', 'class-sst-order-controller.php', 'class-sst-ajax.php' ) as $file ) {
 		require $plugin_root . '/includes/' . $file;
@@ -359,7 +380,10 @@ namespace {
 			if ( 'v1' === sst_get_api_version() ) { $package['request'] = $this->get_lookup_for_package( $package ); }
 			return $this->do_package_lookup( $package, 0 );
 		}
-		protected function handle_error( $message ) { $this->errors[] = $message; }
+		protected function handle_error( $message ) {
+			$this->errors[] = $message;
+			parent::handle_error( $message );
+		}
 	}
 	class Routing_Calculation extends Routing_Order {
 		public $test_package;
@@ -474,6 +498,12 @@ namespace {
 			expect_same( $fail, is_wp_error( $result['response'] ), 'Lookup propagates failure' );
 			expect_same( 1, SST_Rate_Limit::$count, 'Successful and rejected lookup attempts consume one request for ' . $version );
 			assert_route( $version, 'Lookup', '/tax/connections/test-connection/carts', 'Lookup uses selected version, including failure' );
+			check_logs( "$version lookup", $fail ? array( $result['response']->get_error_message() ) : array() );
+			if ( ! $fail ) {
+				$diagnostic = end( Routing_Http::$logs )['_context'];
+				expect_same( $result['cart_id'], $diagnostic['cart_id'], 'Lookup log identifies the cart' );
+				expect_same( array( 1.0 ), $diagnostic['tax_by_line'], 'Lookup log preserves line tax' );
+			}
 
 			Routing_Http::reset( $version );
 			Routing_Http::$fail = $fail;
@@ -533,6 +563,13 @@ namespace {
 		expect_same( 1, count( $calculation->errors ), $name . ' reaches the checkout/order error handler' );
 		expect_same( 0, $calculation->updates, $name . ' never finalizes tax totals' );
 	}
+	Routing_Http::reset( 'v3' );
+	$calculation = new Routing_Calculation( new WC_Order() );
+	$calculation->test_package = array( 'response' => new WP_Error( 'lookup_error', 'Authorization failed for test-login at /connections/test-connection/carts' ) );
+	$calculation->calculate_taxes();
+	check_logs( 'Lookup failure with a connection URL', $calculation->errors );
+	expect_same( 'Failed to calculate sales tax: Authorization failed for [redacted] at /connections/[redacted]/carts', $calculation->errors[0], 'Preserve safe error details' );
+
 	Routing_Http::reset( 'v3' );
 	$valid_cart['lineItems'] = array_reverse( $valid_cart['lineItems'] );
 	Routing_Http::$body = array( 'items' => array( $valid_cart ) );
@@ -734,7 +771,8 @@ namespace {
 		$error = $order->capture_data_import_manually();
 		expect_same( 'sst_capture_mismatch', $error->get_error_code(), "$fault: remote tax treatment does not match the upload" );
 		expect_same( true, false !== strpos( $error->get_error_message(), 'have support void the TaxCloud order' ), "$fault: mismatch explains how to correct the remote order" );
-		$diagnostic = end( Routing_Http::$logs );
+		$diagnostic = end( Routing_Http::$logs )['_context'];
+		check_logs( 'Data Import mismatch' );
 		expect_same( array( array( 'amount' => 0.0, 'rate' => 0.0 ) ), $diagnostic['expected_tax'], "$fault: diagnostic records the uploaded tax" );
 		expect_same( 'taxed-exemption' === $fault ? 1.20 : 0, $diagnostic['returned_tax'][0]['amount'], "$fault: diagnostic records the remote tax" );
 		expect_same( 'pending', $order->get_taxcloud_status(), "$fault: the order remains pending" );
@@ -1081,6 +1119,8 @@ namespace {
 				Routing_Http::reset( $selected );
 				Routing_Http::$fail = $fail;
 				$package = array( 'cart_id' => 'stored-cart', 'customer_id' => 42, 'shipping_method' => 'flat_rate:7', 'cart_items' => array( array( 'type' => 'shipping', 'id' => 'SHIPPING', 'tic' => 11010, 'price' => 10, 'qty' => 1 ) ) );
+				// Old packages can carry credentials unrelated to the active settings.
+				$package['request'] = array( 'apiLoginID' => 'old-secret-login', 'apiKey' => 'old-secret-key' );
 				if ( 'legacy' !== $stored ) { $package['api_version'] = $stored; }
 				if ( 'v3' === $owner ) { $package['cart_items'][0]['itemId'] = 'SHIPPING'; }
 				$order = new WC_Order();
@@ -1089,12 +1129,35 @@ namespace {
 				expect_same( ! $fail, $sst->do_capture(), 'Capture success/failure returned' );
 				assert_route( $owner, 'AuthorizedWithCapture', '/tax/connections/test-connection/carts/orders', 'Capture preserves package owner after switch' );
 				expect_same( $fail ? 'pending' : 'captured', $sst->get_taxcloud_status(), 'Capture changes status only on success' );
+				check_logs( "$owner capture", $sst->errors );
+				$entries = array_column( Routing_Http::$logs, null, 'message' );
+				$summary = $entries['Capturing order packages:']['_context'];
+				expect_same( $owner, $summary['api_version'], 'Log identifies the actual API used for capture' );
+				expect_same( array( 'stored-cart' ), $summary['cart_ids'], 'Log identifies the saved carts' );
+				if ( 'v1' === $owner ) {
+					$sent = Routing_Http::$v1[0][1]->jsonSerialize();
+					expect_same( 'test-login', $sent['apiLoginID'], 'Capture retains the API login' );
+					expect_same( 'test-connection', $sent['apiKey'], 'Capture retains the API key' );
+					$outcome = $fail ? 'Failed to capture order.' : 'AuthorizedWithCapture request successfully sent.';
+					foreach ( array( 'Sending AuthorizedWithCapture request.', $outcome ) as $event ) {
+						expect_same( 'wootax-order-42', $entries[ $event ]['source'], 'Capture retains the order log source' );
+						expect_same( '42_0', $entries[ $event ]['_context']['order_id'], 'Capture identifies the package order' );
+						expect_same( 'stored-cart', $entries[ $event ]['_context']['cart_id'], 'Capture identifies the lookup cart' );
+					}
+				} else {
+					expect_same( 'Bearer test-token', Routing_Http::$v3[0][2]['headers']['Authorization'], 'V3 capture retains authorization' );
+					if ( $fail ) {
+						expect_same( 503, $entries['Failed to create order from cart in TaxCloud.']['_context']['status'], 'V3 capture retains failure status' );
+					}
+				}
 
 				Routing_Http::reset( $selected );
 				Routing_Http::$fail = $fail;
+				Routing_Http::$body = array( 'connectionId' => 'test-connection', 'access_token' => 'test-token' );
 				$sst->update_meta( 'status', 'partially_refunded' );
 				expect_same( ! $fail, $sst->do_refund( new Routing_Refund() ), 'Repeated partial refund success/failure returned' );
 				assert_route( $owner, 'Returned', '/tax/connections/test-connection/orders/refunds/42_0', 'Refund preserves package owner after switch' );
+				check_logs( "$owner refund", array( $sst->errors, $order->notes ) );
 				expect_same( $fail ? 1 : 0, count( $order->notes ), 'Failed refund leaves an actionable note for either API' );
 			}
 		}

@@ -84,6 +84,49 @@ abstract class SST_Abstract_Cart {
 	}
 
 	/**
+	 * API errors can echo request bodies, authorization headers or connection URLs.
+	 * Keep ordinary rejection details usable in logs, notices and order notes.
+	 */
+	protected function safe_api_detail( $value ) {
+		if ( ! is_scalar( $value ) || preg_match( '/api[\s_-]?(?:login[\s_-]?id|key)|authorization["\'\s]*[:=]|\bbearer\s+|access_?token|connection_?id|tc_(?:id|key)/i', (string) $value ) ) {
+			return '[redacted]';
+		}
+
+		$replacements = array();
+		foreach ( array( $this->api_id, $this->api_key ) as $secret ) {
+			if ( is_string( $secret ) && '' !== $secret ) {
+				$replacements[ $secret ]                  = '[redacted]';
+				$replacements[ rawurlencode( $secret ) ] = '[redacted]';
+			}
+		}
+
+		return strtr( (string) $value, $replacements );
+	}
+
+	/**
+	 * A lookup package still contains the authenticated SDK request before compression.
+	 * Only copy the cart ID and numeric line taxes into diagnostics.
+	 */
+	private function lookup_log_context( $package ) {
+		if ( 'yes' !== SST_Settings::get( 'log_requests' ) ) {
+			return array();
+		}
+
+		$taxes = is_array( $package['response'] ?? null ) ? current( $package['response'] ) : array();
+		$lines = array();
+		foreach ( is_array( $taxes ) ? $taxes : array() as $index => $amount ) {
+			if ( is_int( $index ) && is_numeric( $amount ) && is_finite( (float) $amount ) ) {
+				$lines[ $index ] = (float) $amount;
+			}
+		}
+
+		return array(
+			'cart_id'     => $this->safe_api_detail( $package['cart_id'] ?? '' ),
+			'tax_by_line' => $lines,
+		);
+	}
+
+	/**
 	 * Perform a tax lookup and update the sales tax for all items.
 	 *
 	 * @return bool True on success, false on error.
@@ -110,7 +153,7 @@ abstract class SST_Abstract_Cart {
 
 			// Real-time tax calculation is disabled?.
 			if ( 'data_mover' === sst_integration_mode() ) {
-				SST_Logger::add( __( 'Real-time tax calculation is disabled. Calculating tax from saved packages.', 'simple-sales-tax' ), $package );
+				SST_Logger::add( __( 'Real-time tax calculation is disabled. Calculating tax from saved packages.', 'simple-sales-tax' ), $this->lookup_log_context( $package ) );
 				continue;
 			}
 
@@ -165,7 +208,7 @@ abstract class SST_Abstract_Cart {
 					sprintf(
 						/* translators: error message from TaxCloud API response. */
 						__( 'Failed to calculate sales tax: %s', 'simple-sales-tax' ),
-						$response->get_error_message()
+						$this->safe_api_detail( $response->get_error_message() )
 					)
 				);
 
@@ -205,8 +248,7 @@ abstract class SST_Abstract_Cart {
 					__(
 						'Failed to calculate sales tax: Shipping origin address is invalid.',
 						'simple-sales-tax'
-					),
-					$package
+					)
 				);
 				continue;
 			}
@@ -242,7 +284,7 @@ abstract class SST_Abstract_Cart {
 					$this->save_package( $hash, $saved_package );
 				}
 			} else {
-				SST_Logger::debug( __( 'Tax lookup skipped: Package already saved.', 'simple-sales-tax' ), $saved_package );
+				SST_Logger::debug( __( 'Tax lookup skipped: Package already saved.', 'simple-sales-tax' ), $this->lookup_log_context( $saved_package ) );
 			}
 
 			if ( $saved_package ) {
@@ -299,11 +341,11 @@ abstract class SST_Abstract_Cart {
 
 			$package['cart_id']  = key( $package['response'] );
 
-			SST_Logger::debug( __( 'Tax lookup response:', 'simple-sales-tax' ), $package );
+			SST_Logger::debug( __( 'Tax lookup response:', 'simple-sales-tax' ), $this->lookup_log_context( $package ) );
 		} catch ( Throwable $ex ) {
-			$package['response'] = new WP_Error( 'lookup_error', $ex->getMessage() );
-			// Logging.
-			SST_Logger::debug( __( 'Tax lookup failed. Exception:', 'simple-sales-tax' ), $ex );
+			$detail              = $this->safe_api_detail( $ex->getMessage() );
+			$package['response'] = new WP_Error( 'lookup_error', $detail );
+			SST_Logger::debug( __( 'Tax lookup failed. Exception:', 'simple-sales-tax' ), array( 'exception' => get_class( $ex ), 'message' => $detail ) );
 		}
 
 		return $package;
@@ -341,11 +383,11 @@ abstract class SST_Abstract_Cart {
 			$package['response'] = $this->prepare_v3_response( $response, $request );
 			$package['cart_id']  = key( $package['response'] );
 
-			SST_Logger::debug( __( 'TaxCloud V3 lookup response:', 'simple-sales-tax' ), $package );
+			SST_Logger::debug( __( 'TaxCloud V3 lookup response:', 'simple-sales-tax' ), $this->lookup_log_context( $package ) );
 		} catch ( Throwable $ex ) {
-			$package['response'] = new WP_Error( 'lookup_error', $ex->getMessage() );
-			// Logging.
-			SST_Logger::debug( __( 'TaxCloud V3 lookup failed. Exception:', 'simple-sales-tax' ), $ex );
+			$detail              = $this->safe_api_detail( $ex->getMessage() );
+			$package['response'] = new WP_Error( 'lookup_error', $detail );
+			SST_Logger::debug( __( 'TaxCloud V3 lookup failed. Exception:', 'simple-sales-tax' ), array( 'exception' => get_class( $ex ), 'message' => $detail ) );
 		}
 
 		return $package;
@@ -691,7 +733,7 @@ abstract class SST_Abstract_Cart {
 						$this->save();
 					}
 				} catch ( Exception $ex ) {
-					SST_Logger::add( 'Failed to register single-purchase certificate in V3: ' . $ex->getMessage() );
+					SST_Logger::add( 'Failed to register single-purchase certificate in V3: ' . $this->safe_api_detail( $ex->getMessage() ) );
 					throw $ex;
 				}
 			}
@@ -844,7 +886,7 @@ abstract class SST_Abstract_Cart {
 					'changes'    => array(),
 				) );
 			}
-			SST_Logger::add( __( 'Shipping destination is not a verified address.', 'simple-sales-tax' ), $ex );
+			SST_Logger::add( __( 'Shipping destination is not a verified address.', 'simple-sales-tax' ), $this->safe_api_detail( $ex->getMessage() ) );
 			return array();
 		}
 
