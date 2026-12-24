@@ -36,7 +36,8 @@ class SST_Integration extends WC_Integration {
 		// Register action hooks.
 		add_filter( 'woocommerce_settings_api_sanitized_fields_' . $this->id, array( $this, 'preserve_data_import_disabled_settings' ) );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'process_admin_options' ) );
-		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'refresh_origin_address_list' ), 15 );
+		add_filter( 'woocommerce_settings_api_sanitized_fields_' . $this->id, array( $this, 'filter_origin_addresses' ), 20 );
+		add_action( 'woocommerce_update_options_integration_' . $this->id, array( 'SST_Settings', 'load_settings' ), 15 );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'update_data_mover_settings' ), 20 );
 		add_action( 'admin_init', array( $this, 'maybe_download_debug_report' ) );
 		add_action( 'woocommerce_hide_sst_address_mismatch_notice', array( $this, 'maybe_dismiss_address_notice' ) );
@@ -251,7 +252,7 @@ class SST_Integration extends WC_Integration {
 									sprintf(
 										/* translators: %s: TaxCloud Locations page URL. */
 										__(
-											'Oops! It appears there are no addresses in your TaxCloud account. Please add at least one address on the <a href="%s" target="_blank" class="tc-locations-link">Locations</a> page in TaxCloud and then save your settings to refresh the address list.',
+											'No shipping origins are available. Check the <a href="%s" target="_blank" class="tc-locations-link">Locations</a> page in TaxCloud, then save your settings to refresh the address list.',
 											'simple-sales-tax'
 										),
 										esc_url( $locations_url )
@@ -421,37 +422,68 @@ class SST_Integration extends WC_Integration {
 	}
 
 	/**
-	 * Refreshes the origin address list after the plugin settings are updated.
-	 *
-	 * Hold on refreshing until all legacy addresses have been mapped to
-	 * TaxCloud Locations to avoid breaking backward compatibility with
-	 * existing SST installations.
+	 * Save origins and their default flags with the WooCommerce form. Individual
+	 * update_option() calls also run this filter and should not trigger a lookup.
 	 */
+	public function filter_origin_addresses( $settings ) {
+		if ( ! doing_action( 'woocommerce_update_options_integration_' . $this->id ) ) {
+			return $settings;
+		}
+
+		return $this->with_refreshed_origins( $settings );
+	}
+
+	/** Refresh saved origins when called directly outside the settings form. */
 	public function refresh_origin_address_list() {
-		$should_refresh_addresses = (
-			version_compare( get_option( 'wootax_version' ), '6.2', '>=' )
-			&& ! SST_Settings::get( 'address_mismatch', false )
-		);
-
-		if ( ! $should_refresh_addresses ) {
-			return $result;
-		}
-
-		// Reload settings so new API key is used.
+		$settings = get_option( 'woocommerce_wootax_settings', array() );
+		update_option( 'woocommerce_wootax_settings', $this->with_refreshed_origins( $settings ) );
 		SST_Settings::load_settings();
+	}
 
-		// Refresh addresses.
-		$default_origins = SST_Settings::get( 'default_origin_addresses', array() );
-		$addresses       = SST_Addresses::get_origin_addresses( true );
-
-		foreach ( $addresses as $address ) {
-			$address->setDefault( in_array( $address->getID(), $default_origins ) );
+	/** Reconcile the submitted selection with the locations returned by TaxCloud. */
+	private function with_refreshed_origins( $settings ) {
+		SST_Settings::load_settings();
+		// Legacy addresses must be mapped to TaxCloud IDs before they can be refreshed.
+		if ( version_compare( get_option( 'wootax_version' ), '6.2', '<' ) || SST_Settings::get( 'address_mismatch', false ) ) {
+			return $settings;
 		}
 
-		SST_Settings::set(
-			'addresses',
-			array_map( 'json_encode', $addresses )
-		);
+		// Apply the same overrides as SST_Settings::get() to the pending credentials.
+		$login = apply_filters( 'sst_get_option', $settings['tc_id'] ?? '', 'tc_id' );
+		$key   = apply_filters( 'sst_get_option', $settings['tc_key'] ?? '', 'tc_key' );
+		if ( ! $login && ! $key ) {
+			$settings['addresses']                = array();
+			$settings['default_origin_addresses'] = array();
+			return $settings;
+		}
+
+		$addresses  = SST_Addresses::fetch_origin_addresses( $login, $key );
+		$same_login = $login === SST_Settings::get( 'tc_id' );
+		if ( is_wp_error( $addresses ) ) {
+			if ( ! $same_login || $key !== SST_Settings::get( 'tc_key' ) ) {
+				WC_Admin_Settings::add_error( __( 'Could not refresh origins with the new credentials. Settings were not saved. Check your credentials and try again.', 'simple-sales-tax' ) );
+				return get_option( 'woocommerce_wootax_settings', array() );
+			}
+			WC_Admin_Settings::add_error( $addresses->get_error_message() );
+			$addresses = SST_Addresses::get_origin_addresses();
+		} elseif ( $same_login ) {
+			$saved     = array_map( 'json_decode', (array) SST_Settings::get( 'addresses', array() ) );
+			$addresses = SST_Addresses::order_origin_addresses( $addresses, $saved );
+		}
+
+		$selected = (array) ( $settings['default_origin_addresses'] ?? array() );
+		$defaults = $same_login ? array_values( array_intersect( $selected, array_keys( $addresses ) ) ) : array();
+		if ( $selected && ! $defaults && $addresses ) {
+			WC_Admin_Settings::add_error( __( 'Your selected shipping origins are no longer available. Select at least one origin and save again.', 'simple-sales-tax' ) );
+		}
+		$default_ids = array_fill_keys( $defaults, true );
+		foreach ( $addresses as $address ) {
+			$address->setDefault( isset( $default_ids[ $address->getID() ] ) );
+		}
+
+		$settings['default_origin_addresses'] = $defaults;
+		$settings['addresses']                = array_map( 'wp_json_encode', $addresses );
+		return $settings;
 	}
 
 	/**
