@@ -68,6 +68,8 @@ class SST_Install {
 	 */
 	public static function init() {
 		add_action( 'init', array( __CLASS__, 'init_background_updater' ), 5 );
+		// Make new roles available in Users and settings after an upgrade, before WC_Integrations loads form fields.
+		add_action( 'before_woocommerce_init', array( __CLASS__, 'add_roles' ) );
 		add_action( 'admin_init', array( __CLASS__, 'check_version' ), 5 );
 		add_action( 'admin_init', array( __CLASS__, 'trigger_update' ) );
 		add_action( 'admin_init', array( __CLASS__, 'trigger_rate_removal' ) );
@@ -178,7 +180,7 @@ class SST_Install {
 	 * Start update when a user clicks the "Update" button in the dashboard.
 	 */
 	public static function trigger_update() {
-		if ( ! empty( $_GET['do_sst_update'] ) && wp_verify_nonce( $_GET['nonce'], 'sst_update' ) && current_user_can( 'manage_options' ) ) {
+		if ( ! empty( $_GET['do_sst_update'] ) && isset( $_GET['nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['nonce'] ) ), 'sst_update' ) && current_user_can( 'manage_options' ) ) {
 			self::update();
 
 			// Update notice content.
@@ -193,7 +195,7 @@ class SST_Install {
 	public static function trigger_rate_removal() {
 		$keep_rates = ! empty( $_GET['sst_keep_rates'] ) ? sanitize_text_field( wp_unslash( $_GET['sst_keep_rates'] ) ) : ''; // phpcs:ignore WordPress.CSRF.NonceVerification
 
-		if ( ! empty( $keep_rates ) && wp_verify_nonce( $_GET['nonce'], 'sst_keep_rates' ) && current_user_can( 'manage_options' ) ) {
+		if ( ! empty( $keep_rates ) && isset( $_GET['nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['nonce'] ) ), 'sst_keep_rates' ) && current_user_can( 'manage_options' ) ) {
 			global $wpdb;
 			if ( 'no' === $keep_rates ) {
 				$wpdb->query(
@@ -261,15 +263,26 @@ class SST_Install {
 	 * Add custom user roles.
 	 */
 	public static function add_roles() {
-		add_role(
-			'exempt-customer',
-			__( 'Exempt Customer', 'simple-sales-tax' ),
-			array(
-				'read'         => true,
-				'edit_posts'   => false,
-				'delete_posts' => false,
-			)
+		$capabilities = array(
+			'read'         => true,
+			'edit_posts'   => false,
+			'delete_posts' => false,
 		);
+
+		if ( ! get_role( 'exempt-customer' ) ) {
+			add_role(
+				'exempt-customer',
+				__( 'Exempt Customer', 'simple-sales-tax' ),
+				$capabilities
+			);
+		}
+		if ( ! get_role( 'excise-exempt-customer' ) ) {
+			add_role(
+				'excise-exempt-customer',
+				__( 'Excise Exempt Customer', 'simple-sales-tax' ),
+				$capabilities
+			);
+		}
 	}
 
 	/**

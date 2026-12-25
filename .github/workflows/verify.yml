@@ -26,8 +26,10 @@ jobs:
       - name: Install PHP dependencies
         run: composer install
 
-      - name: Setup node
-        uses: actions/setup-node@v2
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
 
       - name: Install Javascript dependencies
         run: npm ci
@@ -39,7 +41,7 @@ jobs:
         run: npm run build:makepot
 
       - name: Run grunt
-        run: grunt
+        run: npx grunt
 
       - name: Build plugin
         run: rsync -av --mkpath --exclude-from=.distignore . ./dist
@@ -69,6 +71,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       max-parallel: 1
       matrix:
         php_version: ["${{needs.prepare.outputs.min_php}}", 8.2]
@@ -86,6 +89,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v2.4.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
 
       - name: Download plugin artifact
         uses: actions/download-artifact@v4.1.7
@@ -118,7 +126,7 @@ jobs:
         working-directory: docker
         run: |
           docker compose logs --tail 100 wordpress
-          docker compose exec -T wordpress sh -c "cat /var/www/html/wp-content/uploads/wc-logs/wootax-* || true"
+          docker compose exec -T wordpress sh -c "cat /var/www/html/wp-content/uploads/wc-logs/wootax-* || true" || true
 
       - name: Upload screenshots
         uses: actions/upload-artifact@v4.4.0

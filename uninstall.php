@@ -23,6 +23,7 @@ if ( $remove_data ) {
 
 	// Roles
 	remove_role( 'exempt-customer' );
+	remove_role( 'excise-exempt-customer' );
 
 	// Options
 	$wpdb->query(

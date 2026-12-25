@@ -23,6 +23,15 @@ class SST_Rate_Limit {
 	private $identifier;
 
 	/**
+	 * Get the customer-facing message shown when tax lookup is skipped.
+	 *
+	 * @return string
+	 */
+	public static function get_notice_message() {
+		return __( 'Tax calculation is temporarily unavailable. Please try again later.', 'simple-sales-tax' );
+	}
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string $identifier Identifier for the request (optional).
@@ -55,7 +64,29 @@ class SST_Rate_Limit {
 			}
 		}
 
-		return 'guest_' . md5( $_SERVER['REMOTE_ADDR'] );
+		$remote_addr = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+		return 'guest_' . md5( $remote_addr );
+	}
+
+	/**
+	 * Check if the current request is exempt from rate limiting.
+	 *
+	 * @return bool
+	 */
+	public function is_exempt() {
+		// Action Scheduler can dispatch subscription payments outside WP-Cron.
+		if ( ( defined( 'DOING_CRON' ) && DOING_CRON ) || doing_action( 'woocommerce_scheduled_subscription_payment' ) ) {
+			return true;
+		}
+
+		// Admin user exemption check.
+		if ( 'yes' === SST_Settings::get( 'taxcloud_rate_limit_skip_admin', 'yes' ) ) {
+			if ( is_admin() || current_user_can( 'manage_woocommerce' ) || current_user_can( 'manage_options' ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -69,8 +100,7 @@ class SST_Rate_Limit {
 			return false;
 		}
 
-		// Admin or background jobs (cron) should bypass the limit.
-		if ( is_admin() || ( defined( 'DOING_CRON' ) && DOING_CRON ) ) {
+		if ( $this->is_exempt() ) {
 			return false;
 		}
 
@@ -95,6 +125,10 @@ class SST_Rate_Limit {
 	public function increment_count() {
 		// Rate limiting disabled?
 		if ( 'yes' !== SST_Settings::get( 'enable_taxcloud_rate_limit', 'no' ) ) {
+			return;
+		}
+
+		if ( $this->is_exempt() ) {
 			return;
 		}
 
@@ -149,12 +183,13 @@ class SST_Rate_Limit {
 	 */
 	public function log_limit_reached() {
 		$message = sprintf(
+			/* translators: %s: customer or session rate-limit identifier. */
 			__( 'TaxCloud lookup rate limit reached for customer/session. ID: %s.', 'simple-sales-tax' ),
 			$this->identifier,
 		);
 
 		SST_Logger::error( $message, array(
-			'uri' => isset( $_SERVER['REQUEST_URI'] ) ? $_SERVER['REQUEST_URI'] : 'N/A',
+			'uri' => isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : 'N/A',
 		) );
 	}
 

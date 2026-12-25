@@ -118,7 +118,7 @@ class SST_WCMP extends SST_Marketplace_Integration {
 
 		if ( isset( $_REQUEST['wootax_tic'][ $variation_id ] ) ) {
 			$select_args['value'] = sanitize_text_field(
-				$_REQUEST['wootax_tic'][ $variation_id ]
+				wp_unslash( $_REQUEST['wootax_tic'][ $variation_id ] )
 			);
 		}
 
@@ -151,7 +151,7 @@ class SST_WCMP extends SST_Marketplace_Integration {
 
 		if ( isset( $_REQUEST['wootax_tic'][ $product_id ] ) ) {
 			$select_args['value'] = sanitize_text_field(
-				$_REQUEST['wootax_tic'][ $product_id ]
+				wp_unslash( $_REQUEST['wootax_tic'][ $product_id ] )
 			);
 		}
 
@@ -176,6 +176,15 @@ class SST_WCMP extends SST_Marketplace_Integration {
 	 */
 	public function is_user_seller( $user_id ) {
 		return is_user_wcmp_vendor( $user_id );
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
+	protected function get_seller_id_for_product( $product_id ) {
+		$vendor = get_wcmp_product_vendors( $product_id );
+
+		return $vendor ? (int) $vendor->id : parent::get_seller_id_for_product( $product_id );
 	}
 
 	/**
@@ -221,7 +230,8 @@ class SST_WCMP extends SST_Marketplace_Integration {
 			);
 		} catch ( Exception $ex ) {
 			// Log the error with debug context.
-			SST_Logger::add( sprintf( __( 'Failed to get origin address for seller %d: %s. Falling back to default store origin.', 'simple-sales-tax' ), $seller_id, $ex->getMessage() ), array(
+			/* translators: 1: seller ID, 2: error message. */
+			SST_Logger::add( sprintf( __( 'Failed to get origin address for seller %1$d: %2$s. Falling back to default store origin.', 'simple-sales-tax' ), $seller_id, $ex->getMessage() ), array(
 				'source' => 'wcmp',
 				'seller_address' => $address,
 				'seller_id' => $seller_id

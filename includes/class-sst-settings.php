@@ -34,12 +34,69 @@ class SST_Settings {
 	private static $settings = array();
 
 	/**
+	 * Default setting values.
+	 *
+	 * @var array
+	 * @since 8.4.14
+	 */
+	private static $defaults = array(
+		'tc_id'                          => '',
+		'tc_key'                         => '',
+		'integration_mode'               => '',
+		'default_origin_addresses'       => array(),
+		'show_exempt'                    => 'false',
+		'company_name'                   => '',
+		'exempt_roles'                   => array( 'exempt-customer' ),
+		'excise_exempt_roles'            => array( 'excise-exempt-customer' ),
+		'restrict_exempt'                => 'no',
+		'show_zero_tax'                  => 'false',
+		'order_show_zero_tax'            => 'true',
+		'log_requests'                   => 'yes',
+		'disable_integration'            => 'no',
+		'force_tax_lookup'               => '',
+		'require_verified_shipping_address' => 'no',
+		'disable_virtual_split'          => '',
+		'capture_orders_in_taxcloud'     => 'yes',
+		'tax_based_on'                   => 'item-price',
+		'api_version'                    => 'v1',
+		'enable_taxcloud_rate_limit'     => 'no',
+		'taxcloud_rate_limit_requests'   => '',
+		'taxcloud_rate_limit_scope'      => 'customer',
+		'taxcloud_rate_limit_window'     => 60,
+		'taxcloud_rate_limit_skip_admin' => 'yes',
+		'show_rate_limit_notice'         => 'no',
+		'remove_all_data'                => 'no',
+	);
+
+	/**
 	 * Load the plugin settings from the options table.
 	 *
 	 * @since 6.3.3
 	 */
 	public static function load_settings() {
 		self::$settings = get_option( self::$options_key, array() );
+	}
+
+	/**
+	 * Get the default value for a setting key.
+	 *
+	 * @param string $key Setting key.
+	 *
+	 * @return mixed Default value.
+	 * @since 8.4.14
+	 */
+	public static function get_default( $key ) {
+		if ( 'shipping_tic' === $key ) {
+			return self::get_default_shipping_tic();
+		}
+		if ( 'capture_trigger' === $key ) {
+			return self::get_default_capture_trigger();
+		}
+		if ( array_key_exists( $key, self::$defaults ) ) {
+			return self::$defaults[ $key ];
+		}
+		$form_fields = self::get_form_fields();
+		return isset( $form_fields[ $key ]['default'] ) ? $form_fields[ $key ]['default'] : '';
 	}
 
 	/**
@@ -73,6 +130,19 @@ class SST_Settings {
 	}
 
 	/**
+	 * Check whether Data Import mode is active.
+	 *
+	 * @return bool
+	 */
+	protected static function is_data_mover_mode() {
+		if ( empty( self::$settings ) ) {
+			self::load_settings();
+		}
+
+		return ! empty( self::$settings['data_mover'] );
+	}
+
+	/**
 	 * Get a list of plugin options and their default values.
 	 *
 	 * @since 5.0
@@ -81,6 +151,35 @@ class SST_Settings {
 		$disable_show_zero_tax = (
 			self::is_using_cart_block() ||
 			self::is_using_checkout_block()
+		);
+		$disable_data_import_settings = self::is_data_mover_mode();
+		$exemption_description        = __(
+			'If you have tax exempt customers, be sure to enable tax exemptions and enter your company name.',
+			'simple-sales-tax'
+		);
+		$rate_limit_description       = __(
+			'Configure rate limiting for TaxCloud tax lookup requests to prevent excessive API calls.',
+			'simple-sales-tax'
+		);
+
+		if ( $disable_data_import_settings ) {
+			$exemption_description .= '<br><strong>' . __(
+				'Tax exemptions are not supported in Data Import mode. These settings are disabled until Integration Mode is switched back to Real Time.',
+				'simple-sales-tax'
+			) . '</strong>';
+			$rate_limit_description .= '<br><strong>' . __(
+				'Real-time TaxCloud lookup requests are not made in Data Import mode. These settings are disabled until Integration Mode is switched back to Real Time.',
+				'simple-sales-tax'
+			) . '</strong>';
+		}
+
+		if ( empty( self::$settings ) ) {
+			self::load_settings();
+		}
+
+		$disable_exemption_sub_settings = (
+			$disable_data_import_settings ||
+			'false' === ( self::$settings['show_exempt'] ?? 'false' )
 		);
 
 		$fields = array(
@@ -112,7 +211,7 @@ class SST_Settings {
 				'desc_tip'    => true,
 				'default'     => '',
 			),
-			// 'tc_connection_id'            => array(
+			// 'tc_integration_id'            => array(
 			// 	'title'       => __( 'TaxCloud Connection ID', 'simple-sales-tax' ),
 			// 	'type'        => 'text',
 			// 	'description' => __(
@@ -172,10 +271,7 @@ class SST_Settings {
 			'exemption_settings'          => array(
 				'title'       => __( 'Exemption Settings', 'simple-sales-tax' ),
 				'type'        => 'title',
-				'description' => __(
-					'If you have tax exempt customers, be sure to enable tax exemptions and enter your company name.',
-					'simple-sales-tax'
-				),
+				'description' => $exemption_description,
 			),
 			'show_exempt'                 => array(
 				'title'       => __( 'Enable Tax Exemptions?', 'simple-sales-tax' ),
@@ -185,8 +281,9 @@ class SST_Settings {
 					'false' => __( 'No', 'simple-sales-tax' ),
 				),
 				'default'     => 'false',
-				'description' => __( 'Set this to "Yes" if you have tax exempt customers.', 'simple-sales-tax' ),
+				'description' => __( 'Set this to "Yes" to allow customers to apply or create exemption certificates during checkout.', 'simple-sales-tax' ),
 				'desc_tip'    => true,
+				'disabled'    => $disable_data_import_settings,
 			),
 			'company_name'                => array(
 				'title'       => __( 'Company Name', 'simple-sales-tax' ),
@@ -197,6 +294,7 @@ class SST_Settings {
 					'simple-sales-tax'
 				),
 				'desc_tip'    => true,
+				'disabled'    => $disable_exemption_sub_settings,
 			),
 			'exempt_roles'                => array(
 				'title'       => __( 'Exempt User Roles', 'simple-sales-tax' ),
@@ -205,17 +303,27 @@ class SST_Settings {
 				'options'     => self::get_user_roles(),
 				'default'     => array( 'exempt-customer' ),
 				'description' => __(
-					'When a user with one of these roles shops on your site, WooTax will automatically find and apply the first exemption certificate associated with their account. Convenient if you have repeat exempt customers.',
+					'When a user with one of these roles shops on your site, TaxCloud will automatically find and apply the first exemption certificate associated with their account. Convenient if you have repeat exempt customers.',
 					'simple-sales-tax'
 				),
-				'desc_tip'    => true,
+				'desc_tip'    => false,
+				'disabled'    => $disable_exemption_sub_settings,
+			),
+			'excise_exempt_roles'         => array(
+				'title'       => __( 'Excise Exempt Roles', 'simple-sales-tax' ),
+				'type'        => 'multiselect',
+				'class'       => 'wc-enhanced-select',
+				'options'     => self::get_user_roles(),
+				'default'     => self::get_default( 'excise_exempt_roles' ),
+				'description' => __( 'Customers with one of these roles are exempt from Colorado firearms and ammunition excise tax. Their sales tax is calculated as usual.', 'simple-sales-tax' ),
+				'desc_tip'    => false,
 			),
 			'restrict_exempt'             => array(
 				'title'       => __( 'Restrict to Exempt Roles', 'simple-sales-tax' ),
 				'type'        => 'select',
 				'default'     => 'no',
 				'description' => __(
-					'Set this to "Yes" to restrict users aside from those specified above from seeing the exemption form during checkout.',
+					'Set this to "Yes" so only customers assigned to an Exempt User Role can view and use the tax exemption form during checkout.',
 					'simple-sales-tax'
 				),
 				'desc_tip'    => true,
@@ -223,6 +331,7 @@ class SST_Settings {
 					'yes' => __( 'Yes', 'simple-sales-tax' ),
 					'no'  => __( 'No', 'simple-sales-tax' ),
 				),
+				'disabled'    => $disable_exemption_sub_settings,
 			),
 			'display_settings'            => array(
 				'title'       => __( 'Display Settings', 'simple-sales-tax' ),
@@ -313,6 +422,28 @@ class SST_Settings {
 				),
 				'desc_tip'    => true,
 			),
+			'disable_integration'         => array(
+				'title'       => __( 'Disable Integration', 'simple-sales-tax' ),
+				'type'        => 'select',
+				'options'     => array(
+					'no'  => __( 'No', 'simple-sales-tax' ),
+					'yes' => __( 'Yes', 'simple-sales-tax' ),
+				),
+				'default'     => 'no',
+				'description' => __(
+					'If enabled, TaxCloud integration will be disabled for both real-time and data mover.',
+					'simple-sales-tax'
+				),
+				'desc_tip'    => true,
+			),
+			'require_verified_shipping_address' => array(
+				'title'       => __( 'Require a verified shipping address at checkout', 'simple-sales-tax' ),
+				'type'        => 'checkbox',
+				'label'       => ' ',
+				'default'     => 'no',
+				'description' => __( 'Stop checkout when TaxCloud rejects a shipping address. Temporary service failures and rate limits allow checkout. Admin orders, REST orders and subscription renewals are never blocked.', 'simple-sales-tax' ),
+				'desc_tip'    => true,
+			),
 			'force_tax_lookup'						=> array(
 				'title'       => __( 'Force Tax Lookup', 'simple-sales-tax' ),
 				'type'        => 'checkbox',
@@ -320,6 +451,18 @@ class SST_Settings {
 				'default'     => '',
 				'description' => __(
 					'When selected, TaxCloud for WooCommerce will force a tax lookup for each order regardless of cached results. This affects on rate limit.',
+					'simple-sales-tax'
+				),
+				'desc_tip'    => true,
+				'disabled'    => $disable_data_import_settings,
+			),
+			'disable_virtual_split'       => array(
+				'title'       => __( 'Do Not Split Virtual Products', 'simple-sales-tax' ),
+				'type'        => 'checkbox',
+				'label'       => ' ',
+				'default'     => '',
+				'description' => __(
+					'When checked, virtual products will use the shipping address if available instead of splitting into a separate billing address package.',
 					'simple-sales-tax'
 				),
 				'desc_tip'    => true,
@@ -335,30 +478,20 @@ class SST_Settings {
 				),
 				'desc_tip'    => true,
 			),
-			'capture_immediately'         => array(
-				'title'       => __( 'Capture Orders Immediately', 'simple-sales-tax' ),
-				'label'       => ' ',
-				'type'        => 'checkbox',
-				'default'     => 'no',
-				'description' => __(
-					'By default, orders are marked as Captured in TaxCloud when they are shipped. Select this option to mark orders as Captured immediately when payment is received. Useful for stores that have items with long lead times.',
-					'simple-sales-tax'
-				),
-				'desc_tip'    => true,
-			),
-			'disable_integration' => array(
-				'title'       => __( 'Disable Integration', 'simple-sales-tax' ),
+			'capture_trigger'             => array(
+				'title'       => __( 'TaxCloud Order Capture Trigger', 'simple-sales-tax' ),
 				'type'        => 'select',
-				'options'     => array(
-					'no'  => __( 'No', 'simple-sales-tax' ),
-					'yes' => __( 'Yes', 'simple-sales-tax' ),
-				),
-				'default'     => 'no',
+				'default'     => self::get_default_capture_trigger(),
 				'description' => __(
-					'If enabled, TaxCloud integration will be disabled for both real-time and data mover.',
+					'Choose when WooCommerce orders should be captured in TaxCloud for reporting and filing.',
 					'simple-sales-tax'
 				),
-				'desc_tip'    => true,
+				'desc_tip'    => false,
+				'options'     => array(
+					'completed'        => __( 'Completed order', 'simple-sales-tax' ),
+					'processing'       => __( 'Processing order (paid)', 'simple-sales-tax' ),
+					'both'             => __( 'Both Processing + Completed', 'simple-sales-tax' ),
+				),
 			),
 			'tax_based_on'                => array(
 				'title'       => __( 'Tax Based On', 'simple-sales-tax' ),
@@ -374,13 +507,24 @@ class SST_Settings {
 				),
 				'desc_tip'    => true,
 			),
+			'api_version'                 => array(
+				'title'       => __( 'API Version', 'simple-sales-tax' ),
+				'type'        => 'select',
+				'options'     => array(
+					'v1' => __( 'V1 (Legacy)', 'simple-sales-tax' ),
+					'v3' => __( 'V3', 'simple-sales-tax' ),
+				),
+				'default'     => 'v1',
+				'description' => __(
+					'Select the TaxCloud API version to use for tax lookups. V1 is the legacy API. V3 is the latest version with improved features. Only switch to V3 if advised by TaxCloud support.',
+					'simple-sales-tax'
+				),
+				'desc_tip'    => true,
+			),
 			'rate_limit_settings'         => array(
 				'title'       => __( 'Rate Limit Settings', 'simple-sales-tax' ),
 				'type'        => 'title',
-				'description' => __(
-					'Configure rate limiting for TaxCloud tax lookup requests to prevent excessive API calls.',
-					'simple-sales-tax'
-				),
+				'description' => $rate_limit_description,
 			),
 			'enable_taxcloud_rate_limit'  => array(
 				'title'       => __( 'Enable TaxCloud Rate Limiting', 'simple-sales-tax' ),
@@ -392,6 +536,7 @@ class SST_Settings {
 					'simple-sales-tax'
 				),
 				'desc_tip'    => false,
+				'disabled'    => $disable_data_import_settings,
 			),
 			'taxcloud_rate_limit_requests' => array(
 				'title'       => __( 'Number of Requests', 'simple-sales-tax' ),
@@ -405,6 +550,7 @@ class SST_Settings {
 				'custom_attributes' => array(
 					'min' => 1,
 				),
+				'disabled'    => $disable_data_import_settings,
 			),
 			'taxcloud_rate_limit_scope'   => array(
 				'title'       => __( 'Apply Rate Limit to', 'simple-sales-tax' ),
@@ -419,6 +565,7 @@ class SST_Settings {
 					'customer' => __( 'Customer / Visitor (per user or session)', 'simple-sales-tax' ),
 					'global'   => __( 'Global (shared across all users)', 'simple-sales-tax' ),
 				),
+				'disabled'    => $disable_data_import_settings,
 			),
 			'taxcloud_rate_limit_window'  => array(
 				'title'       => __( 'Time Window (Minutes)', 'simple-sales-tax' ),
@@ -432,6 +579,19 @@ class SST_Settings {
 				'custom_attributes' => array(
 					'min' => 1,
 				),
+				'disabled'    => $disable_data_import_settings,
+			),
+			'taxcloud_rate_limit_skip_admin' => array(
+				'title'       => __( 'Skip Admin Order Rate Limiting', 'simple-sales-tax' ),
+				'type'        => 'checkbox',
+				'label'       => __( 'Exempt admin users and backend order calculations from rate limits', 'simple-sales-tax' ),
+				'default'     => 'yes',
+				'description' => __(
+					'When enabled, TaxCloud rate limits will not apply to orders created or calculated by admin users.',
+					'simple-sales-tax'
+				),
+				'desc_tip'    => false,
+				'disabled'    => $disable_data_import_settings,
 			),
 			'show_rate_limit_notice'      => array(
 				'title'       => __( 'Notify Customer When Limited', 'simple-sales-tax' ),
@@ -443,6 +603,7 @@ class SST_Settings {
 					'simple-sales-tax'
 				),
 				'desc_tip'    => false,
+				'disabled'    => $disable_data_import_settings,
 			),
 			'remove_all_data'             => array(
 				'title'       => __( 'Remove All Data', 'simple-sales-tax' ),
@@ -509,15 +670,53 @@ class SST_Settings {
 
 		// Get option default if unset.
 		if ( ! isset( self::$settings[ $key ] ) ) {
-			$form_fields            = self::get_form_fields();
-			self::$settings[ $key ] = isset( $form_fields[ $key ] ) ? $form_fields[ $key ]['default'] : '';
+			self::$settings[ $key ] = self::get_default( $key );
 		}
 
-		if ( ! is_null( $empty_value ) && '' === self::$settings[ $key ] ) {
-			self::$settings[ $key ] = $empty_value;
+		$value = self::$settings[ $key ];
+
+		if ( ! is_null( $empty_value ) && '' === $value ) {
+			$value = $empty_value;
 		}
 
-		return apply_filters( 'sst_get_option', self::$settings[ $key ], $key );
+		return apply_filters( 'sst_get_option', $value, $key );
+	}
+
+	/**
+	 * Get the default capture trigger from saved settings.
+	 *
+	 * @return string Capture trigger option.
+	 */
+	protected static function get_default_capture_trigger() {
+		if ( empty( self::$settings ) ) {
+			self::load_settings();
+		}
+
+		if ( 'payment_complete' === ( self::$settings['capture_trigger'] ?? '' ) ) {
+			return 'processing';
+		}
+
+		if ( ! empty( self::$settings['capture_trigger'] ) ) {
+			return self::$settings['capture_trigger'];
+		}
+
+		return 'yes' === ( self::$settings['capture_immediately'] ?? '' ) ? 'processing' : 'completed';
+	}
+
+	/**
+	 * Get the order capture trigger.
+	 *
+	 * @return string One of completed or processing.
+	 */
+	public static function get_capture_trigger() {
+		$valid   = array( 'completed', 'processing', 'both' );
+		$trigger = self::get_default_capture_trigger();
+
+		if ( in_array( $trigger, $valid, true ) ) {
+			return $trigger;
+		}
+
+		return 'completed';
 	}
 
 	/**

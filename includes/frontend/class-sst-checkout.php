@@ -7,7 +7,6 @@ if ( ! defined( 'ABSPATH' ) ) {
 use \Automattic\WooCommerce\StoreApi\Exceptions\RouteException;
 use \TaxCloud\ExemptionCertificate;
 use \TaxCloud\ExemptionCertificateBase;
-use Automattic\WooCommerce\StoreApi\Utilities\NoticeHandler;
 
 /**
  * Checkout.
@@ -28,6 +27,13 @@ class SST_Checkout extends SST_Abstract_Cart {
 	private $cart = null;
 
 	/**
+	 * Tax-inclusive total captured during a Stripe Express Checkout calculation.
+	 *
+	 * @var float|null
+	 */
+	private $stripe_express_checkout_total = null;
+
+	/**
 	 * Cart validation errors.
 	 *
 	 * @var array
@@ -41,6 +47,8 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 */
 	public function __construct() {
 		add_filter( 'woocommerce_calculated_total', array( $this, 'calculate_tax_totals' ), 1100, 2 );
+		add_filter( 'woocommerce_find_rates', array( $this, 'filter_manual_tax_rates' ), 10, 2 );
+		add_filter( 'wc_stripe_calculated_total', array( $this, 'filter_stripe_calculated_total' ), 10, 3 );
 		add_filter( 'woocommerce_cart_hide_zero_taxes', array( $this, 'hide_zero_taxes' ) );
 		add_action( 'woocommerce_checkout_order_created', array( $this, 'handle_legacy_checkout' ) );
 		add_action( 'woocommerce_cart_emptied', array( $this, 'clear_session_data' ) );
@@ -49,6 +57,7 @@ class SST_Checkout extends SST_Abstract_Cart {
 		add_filter( 'wootax_cart_packages', array( $this, 'handle_negative_fees' ), PHP_INT_MAX - 1 );
 		add_action( 'woocommerce_init', array( $this, 'init_certificate_id' ) );
 		add_action( 'woocommerce_store_api_checkout_update_order_from_request', array( $this, 'handle_checkout' ), 10, 2 );
+		add_action( 'woocommerce_store_api_checkout_update_customer_from_request', array( $this, 'validate_store_api_address' ), 10, 2 );
 		add_action( 'woocommerce_cart_calculate_fees', array( $this, 'add_co_excise_tax_fee' ) );
 		add_action( 'template_redirect', array( $this, 'add_rate_limit_notice' ), 10 );
 
@@ -59,17 +68,36 @@ class SST_Checkout extends SST_Abstract_Cart {
 		}
 
 		add_action( 'woocommerce_checkout_create_order_shipping_item', array( $this, 'add_shipping_meta' ), 10, 3 );
-
-		add_action( 'woocommerce_store_api_cart_get_cart', function () {
-		    NoticeHandler::add_notice(
-		        'delivery_info_notice',
-		        'Delivery may take 2–3 extra days for remote areas.',
-		        'notice' // notice | success | error
-		    );
-		});
+		add_action( 'woocommerce_checkout_create_order_line_item', array( $this, 'save_cart_item_key' ), 10, 2 );
+		add_action( 'woocommerce_checkout_create_order_fee_item', array( $this, 'save_cart_fee_key' ), 10, 2 );
 
 		parent::__construct();
 
+	}
+
+	/**
+	 * Keep the lookup line reference, including when the same product appears
+	 * in both a bundle and a standalone cart line.
+	 *
+	 * @param WC_Order_Item_Product $item          New order line.
+	 * @param string                $cart_item_key Original WooCommerce cart line key.
+	 */
+	public function save_cart_item_key( $item, $cart_item_key ) {
+		if ( $this->is_integration_active() ) {
+			$item->add_meta_data( '_sst_cart_item_key', $cart_item_key, true );
+		}
+	}
+
+	/**
+	 * Retain the cart fee ID for Data Import, including fees with custom IDs.
+	 *
+	 * @param WC_Order_Item_Fee $item    New order fee.
+	 * @param string            $fee_key Original WooCommerce cart fee key.
+	 */
+	public function save_cart_fee_key( $item, $fee_key ) {
+		if ( 'data_mover' === sst_integration_mode() && $this->is_integration_active() ) {
+			$item->add_meta_data( '_sst_cart_fee_key', (string) $fee_key, true );
+		}
 	}
 
 	/**
@@ -84,8 +112,8 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @since 5.0
 	 */
 	public function calculate_tax_totals( $total, $cart ) {
-		// Disable tax calculation if integration is disabled
-		if ( 'yes' === SST_Settings::get( 'disable_integration', 'no' ) ) {
+		// Disable tax calculation if integration is disabled or unconfigured
+		if ( ! $this->is_integration_active() ) {
 			return $total;
 		}
 
@@ -111,20 +139,14 @@ class SST_Checkout extends SST_Abstract_Cart {
 
 		$this->cart = new SST_Cart_Proxy( $cart );
 
-		$should_calculate = (
-			is_cart() ||
-			is_checkout() ||
-			doing_action( 'wc_ajax_square_digital_wallet_recalculate_totals' ) ||
-			$this->is_store_api_request() ||
-			$this->is_edit_subscription_request() ||
-			$this->is_stripe_express_checkout_request()
-		);
+		$is_stripe_express_checkout_request = $this->is_stripe_express_checkout_request();
 
-		if ( apply_filters( 'sst_calculate_tax_totals', $should_calculate ) ) {
+		if ( $this->should_calculate_tax_totals() ) {
 			$this->calculate_taxes();
 
 			/**
 			 * Skip tax calculation if real-time tax calculation is disabled. [Data Import Mode]
+			 *
 			 * @since 8.4.1
 			 */
 			if ( 'data_mover' === sst_integration_mode() ) {
@@ -132,20 +154,73 @@ class SST_Checkout extends SST_Abstract_Cart {
 				return $total;
 			}
 
+			$taxes = $this->cart->get_taxes();
+
 			/**
 			 * Woo won't include the taxes calculated by SST in the total so
 			 * we add them in here.
 			 */
-			foreach ( $this->cart->get_taxes() as $rate_id => $tax ) {
-				if ( (int) SST_RATE_ID === $rate_id ) {
-					$tax_total += $tax;
+			foreach ( $taxes as $rate_id => $tax ) {
+				if ( (int) SST_RATE_ID === (int) $rate_id ) {
+					$tax_total += (float) $tax;
 				}
 			}
+
+			$this->cart->set_total_tax( WC_Tax::get_tax_total( $taxes ) );
 		}
 
-		$this->cart->set_total_tax( WC_Tax::get_tax_total( $this->cart->get_taxes() ) );
+		$calculated_total = (float) $total + $tax_total;
 
-		return $total + $tax_total;
+		if ( $is_stripe_express_checkout_request ) {
+			$this->stripe_express_checkout_total = $calculated_total;
+		}
+
+		return $calculated_total;
+	}
+
+	/**
+	 * Keep WooCommerce rates available to POS apps without also charging them
+	 * during a US checkout whose taxes will be calculated by TaxCloud.
+	 *
+	 * Filter after WooCommerce's rate cache so online requests do not cache an
+	 * empty result for subsequent POS or non-TaxCloud calculations.
+	 *
+	 * @param array $rates Matched WooCommerce rates.
+	 * @param array $args  Tax location and class.
+	 * @return array
+	 */
+	public function filter_manual_tax_rates( $rates, $args ) {
+		if (
+			'US' === ( $args['country'] ?? '' )
+			&& 'yes' !== SST_Settings::get( 'disable_integration', 'no' )
+			&& 'data_mover' !== sst_integration_mode()
+			&& SST_Settings::get( 'tc_id' )
+			&& SST_Settings::get( 'tc_key' )
+			&& WC()->session
+			&& $this->should_calculate_tax_totals()
+		) {
+			return array();
+		}
+
+		return $rates;
+	}
+
+	/**
+	 * Whether this request uses TaxCloud's cart calculation.
+	 *
+	 * @return bool
+	 */
+	private function should_calculate_tax_totals() {
+		$should_calculate = (
+			is_cart()
+			|| is_checkout()
+			|| doing_action( 'wc_ajax_square_digital_wallet_recalculate_totals' )
+			|| $this->is_store_api_request()
+			|| $this->is_edit_subscription_request()
+			|| $this->is_stripe_express_checkout_request()
+		);
+
+		return apply_filters( 'sst_calculate_tax_totals', $should_calculate );
 	}
 
 	/**
@@ -179,8 +254,73 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @since 8.3.5
 	 */
 	protected function is_stripe_express_checkout_request() {
-		global $wp_query;
-		return defined( 'WC_DOING_AJAX' ) && 'wc_stripe_get_shipping_options' === $wp_query->get( 'wc-ajax' );
+		$express_checkout_actions = array(
+			'wc_stripe_get_cart_details',
+			'wc_stripe_get_shipping_options',
+			'wc_stripe_update_shipping_method',
+			'wc_stripe_add_to_cart',
+			'wc_stripe_get_selected_product_data',
+		);
+
+		foreach ( $express_checkout_actions as $action ) {
+			if ( doing_action( 'wc_ajax_' . $action ) ) {
+				return true;
+			}
+		}
+
+		if ( ! defined( 'WC_DOING_AJAX' ) || ! WC_DOING_AJAX ) {
+			return false;
+		}
+
+		// WC AJAX endpoints are passed in the query string. Read it directly
+		// because the query variable is not reliable throughout every AJAX lifecycle.
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Reading the WooCommerce routing argument only.
+		$ajax_action = isset( $_GET['wc-ajax'] )
+			? sanitize_key( wp_unslash( $_GET['wc-ajax'] ) )
+			: '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+
+		if ( '' === $ajax_action ) {
+			global $wp_query;
+
+			if ( $wp_query instanceof WP_Query ) {
+				$ajax_action = sanitize_key( $wp_query->get( 'wc-ajax' ) );
+			}
+		}
+
+		return in_array( $ajax_action, $express_checkout_actions, true );
+	}
+
+	/**
+	 * Supply Stripe with the tax-inclusive total captured during calculation.
+	 *
+	 * Stripe's response builder can observe cart totals after TaxCloud's tax state
+	 * has been reset. Use the value captured earlier on this request, while the
+	 * TaxCloud result and WooCommerce total were synchronized.
+	 *
+	 * @param float   $calculated_total Stripe total in the currency's smallest unit.
+	 * @param float   $order_total      WooCommerce cart total in store currency.
+	 * @param WC_Cart $cart             WooCommerce cart instance.
+	 *
+	 * @return float
+	 */
+	public function filter_stripe_calculated_total( $calculated_total, $order_total, $cart ) {
+		if (
+			! $cart ||
+			! class_exists( 'WC_Stripe_Helper' ) ||
+			! $this->is_integration_active() ||
+			! $this->is_stripe_express_checkout_request() ||
+			null === $this->stripe_express_checkout_total
+		) {
+			return $calculated_total;
+		}
+
+		$stripe_total = WC_Stripe_Helper::get_stripe_amount(
+			$this->stripe_express_checkout_total,
+			get_woocommerce_currency()
+		);
+
+		return max( 0, $stripe_total );
 	}
 
 	/**
@@ -189,12 +329,22 @@ class SST_Checkout extends SST_Abstract_Cart {
 	public function calculate_taxes() {
 		$this->errors = array();
 
-		if ( 'new' === $this->get_certificate_id() ) {
-			// Assume 0 tax until checkout is processed and new certificate is saved
-			$this->reset_taxes();
-			$this->update_taxes();
+		if ( ! $this->is_integration_active() ) {
+			return parent::calculate_taxes();
+		}
 
-			return true;
+		if ( 'new' === $this->get_certificate_id() ) {
+			$post_data = $this->get_post_data();
+			$state     = $post_data['certificate']['ExemptState']
+				?? WC()->session->get( 'sst_new_certificate_state', '' );
+			if ( $this->new_certificate_covers_packages( $state ) ) {
+				// The new certificate is saved during checkout; all packages must
+				// be covered before showing an exempt tax estimate.
+				$this->reset_taxes();
+				$this->update_taxes();
+
+				return true;
+			}
 		}
 
 		// Try to use cached packages first, create new ones if needed
@@ -207,6 +357,69 @@ class SST_Checkout extends SST_Abstract_Cart {
 		}
 
 		return parent::calculate_taxes();
+	}
+
+	/**
+	 * Check every effective package destination for a new certificate.
+	 *
+	 * @param string $state State selected in the certificate form.
+	 * @return bool
+	 */
+	protected function new_certificate_covers_packages( $state ) {
+		if ( ! is_string( $state ) ) {
+			return false;
+		}
+
+		$state = strtoupper( trim( (string) $state ) );
+		if ( ! $state || ! WC()->cart ) {
+			return false;
+		}
+
+		if ( ! $this->cart ) {
+			$this->cart = new SST_Cart_Proxy( WC()->cart );
+		}
+
+		$packages = $this->create_packages();
+		if ( ! $packages ) {
+			return false;
+		}
+
+		foreach ( $packages as $package ) {
+			if (
+				! isset( $package['destination'] )
+				|| ! SST_Addresses::is_address_object( $package['destination'] )
+				|| $state !== strtoupper( $package['destination']->getState() )
+			) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Include an eligible new certificate in the excise tax estimate.
+	 * Its fields must still be validated and the certificate saved at checkout.
+	 *
+	 * @param array  $items Cart items.
+	 * @param string $state Destination state.
+	 * @return float
+	 */
+	protected function calculate_excise_tax( $items, $state ) {
+		if ( 'new' === $this->get_certificate_id() ) {
+			$post_data    = $this->get_post_data();
+			$exempt_state = $post_data['certificate']['ExemptState']
+				?? WC()->session->get( 'sst_new_certificate_state', '' );
+			if (
+				is_string( $exempt_state )
+				&& strtoupper( trim( $exempt_state ) ) === strtoupper( $state )
+				&& $this->new_certificate_covers_packages( $exempt_state )
+			) {
+				return 0;
+			}
+		}
+
+		return parent::calculate_excise_tax( $items, $state );
 	}
 
 	/**
@@ -272,22 +485,7 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @since 5.0
 	 */
 	protected function get_package_shipping_rate( $key, $package ) {
-		$chosen_methods = WC()->session->get( 'chosen_shipping_methods' );
-
-		/* WC Multiple Shipping doesn't use chosen_shipping_methods -_- */
-		if ( function_exists( 'wcms_session_isset' ) && wcms_session_isset( 'shipping_methods' ) ) {
-			$chosen_methods = array();
-
-			foreach ( wcms_session_get( 'shipping_methods' ) as $package_key => $method ) {
-				$chosen_methods[ $package_key ] = $method['id'];
-			}
-		}
-
-		if ( isset( $chosen_methods[ $key ], $package['rates'][ $chosen_methods[ $key ] ] ) ) {
-			return $package['rates'][ $chosen_methods[ $key ] ];
-		}
-
-		return null;
+		return SST_Shipping::get_chosen_package_rate( $key, $package );
 	}
 
 	/**
@@ -307,17 +505,28 @@ class SST_Checkout extends SST_Abstract_Cart {
 		/*
 		 * After WooCommerce 3.0, items that do not need shipping are excluded
 		 * from shipping packages. To ensure that these products are taxed, we
-		 * create a special package for them.
+		 * create a special package for them unless disable_virtual_split is enabled.
 		 */
-		$virtual_package = $this->create_virtual_package();
+		if ( 'yes' === SST_Settings::get( 'disable_virtual_split' ) && ! empty( $packages ) ) {
+			$digital_items = $this->get_items_not_needing_shipping();
+			if ( ! empty( $digital_items ) ) {
+				$first_key = key( $packages );
+				$packages[ $first_key ]['contents'] = array_merge(
+					$packages[ $first_key ]['contents'],
+					$digital_items
+				);
+			}
+		} else {
+			$virtual_package = $this->create_virtual_package();
 
-		// Debug Logging
-		if ( empty( $virtual_package ) ) {
-			SST_Logger::add( __( 'Missing virtual packages', 'simple-sales-tax' ) );
-		} 
+			// Debug Logging
+			if ( empty( $virtual_package ) ) {
+				SST_Logger::add( __( 'Missing virtual packages', 'simple-sales-tax' ) );
+			} 
 
-		if ( $virtual_package ) {
-			$packages[] = $virtual_package;
+			if ( $virtual_package ) {
+				$packages[] = $virtual_package;
+			}
 		}
 
 		return $packages;
@@ -331,26 +540,7 @@ class SST_Checkout extends SST_Abstract_Cart {
 	protected function create_virtual_package() {
 		$digital_items = $this->get_items_not_needing_shipping();
 
-		if ( ! empty( $digital_items ) ) {
-			return sst_create_package(
-				array(
-					'contents'    => $digital_items,
-					'destination' => array(
-						'country'   => WC()->customer->get_billing_country(),
-						'address'   => WC()->customer->get_billing_address(),
-						'address_2' => WC()->customer->get_billing_address_2(),
-						'city'      => WC()->customer->get_billing_city(),
-						'state'     => WC()->customer->get_billing_state(),
-						'postcode'  => WC()->customer->get_billing_postcode(),
-					),
-					'user'        => array(
-						'ID' => get_current_user_id(),
-					),
-				)
-			);
-		}
-
-		return false;
+		return $digital_items ? sst_create_virtual_cart_package( $digital_items ) : false;
 	}
 
 	/**
@@ -361,6 +551,9 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 */
 	protected function create_packages() {
 		$packages = array();
+		// Replace outcomes on every calculation so an edited/removed destination
+		// cannot leave a stale rejection or note in the customer's session.
+		WC()->session->set( 'sst_address_verification', array() );
 
 		// Let devs change the packages before we split them.
 		$raw_packages = apply_filters(
@@ -385,6 +578,11 @@ class SST_Checkout extends SST_Abstract_Cart {
 
 			if ( SST_Shipping::is_local_pickup( array( $method->method_id ) ) ) {
 				$pickup_address = apply_filters( 'wootax_pickup_address', SST_Addresses::get_default_address(), null );
+
+				// Keep the customer destination when no pickup address is available.
+				if ( is_null( $pickup_address ) ) {
+					continue;
+				}
 
 				$raw_packages[ $key ]['destination'] = array(
 					'country'   => 'US',
@@ -438,6 +636,41 @@ class SST_Checkout extends SST_Abstract_Cart {
 		}
 
 		return apply_filters( 'wootax_cart_packages', $packages, $this->cart );
+	}
+
+	/** Keep verification outcomes even when tax lookup uses a cached package. */
+	protected function handle_address_verification( $outcome ) {
+		$outcomes = WC()->session->get( 'sst_address_verification', array() );
+		$outcomes[ $outcome['input_hash'] ] = $outcome;
+		WC()->session->set( 'sst_address_verification', $outcomes );
+	}
+
+	/** Only explicit address rejections can block customer checkout. */
+	private function validate_shipping_address( $errors ) {
+		if ( 'yes' !== SST_Settings::get( 'require_verified_shipping_address', 'no' ) || ! WC()->session ) {
+			return;
+		}
+		foreach ( WC()->session->get( 'sst_address_verification', array() ) as $outcome ) {
+			if ( 'rejected' === $outcome['status'] ) {
+				$errors->add( 'sst_shipping_address', __( "We couldn't verify your shipping address. Please check the street, city and ZIP code.", 'simple-sales-tax' ) );
+				return;
+			}
+		}
+	}
+
+	/** Validate the submitted Block Checkout address before a draft order is created. */
+	public function validate_store_api_address( $customer, $request ) {
+		if ( ! $this->is_integration_active() || 'POST' !== $request->get_method() || ! WC()->cart || ! WC()->session ) {
+			return;
+		}
+		// The request has now updated WC()->customer. Recalculate both verification
+		// and tax so the note and totals describe the address submitted in this POST.
+		WC()->cart->calculate_totals();
+		$errors = new WP_Error();
+		$this->validate_shipping_address( $errors );
+		if ( $errors->has_errors() ) {
+			throw new RouteException( 'sst_shipping_address', $errors->get_error_message(), 400 ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
+		}
 	}
 
 	/**
@@ -544,12 +777,16 @@ class SST_Checkout extends SST_Abstract_Cart {
 	/**
 	 * Get the exemption certificate for the customer.
 	 *
-	 * @return ExemptionCertificateBase
+	 * @return ExemptionCertificateBase|null
 	 */
 	public function get_certificate() {
+		if ( 'data_mover' === sst_integration_mode() ) {
+			return null;
+		}
+
 		$certificate_id = $this->get_certificate_id();
 
-		if ( $certificate_id && 'none' !== $certificate_id ) {
+		if ( $certificate_id && 'new' !== $certificate_id ) {
 			// Apply saved entity-based cert
 			return new ExemptionCertificateBase( $certificate_id );
 		}
@@ -569,43 +806,57 @@ class SST_Checkout extends SST_Abstract_Cart {
 			return '';
 		}
 
-		// For users with an exempt role, select the first available certificate
-		$certificates   = SST_Certificates::get_certificates_formatted();
-		$certificate_id = count( $certificates ) > 0
-			? current( array_keys( $certificates ) )
-			: '';
+		if ( ! WC()->customer ) {
+			return '';
+		}
 
-		return $certificate_id;
+		$state = WC()->customer->get_shipping_state() ?: WC()->customer->get_billing_state();
+		return SST_Certificates::get_default_certificate_id_for_state( $state );
 	}
 
 	/**
 	 * Initialize certificate ID in session.
 	 */
 	public function init_certificate_id() {
-		if ( ! WC()->session ) {
+		if ( ! WC()->session || ! $this->is_integration_active() ) {
+			return;
+		}
+
+		// Revalidate selections retained from earlier requests or customers.
+		$current_cert_id = $this->get_certificate_id();
+		if ( ! is_user_logged_in() || ! sst_should_show_tax_exemption_form() || 'data_mover' === sst_integration_mode() ) {
 			return;
 		}
 
 		$post_data = $this->get_post_data();
 
 		if ( isset( $post_data['certificate_id'] ) ) {
-			$certificate_id = sanitize_text_field(
-				wp_unslash( $post_data['certificate_id'] )
-			);
+			$selection = is_string( $post_data['certificate_id'] )
+				? wp_unslash( $post_data['certificate_id'] )
+				: '';
+			$certificate_id = SST_Certificates::get_checkout_certificate_id( $selection );
 
-			if ( 'none' === $certificate_id ) {
-				$certificate_id = '';
+			if ( 'none' === $selection || '' === $selection ) {
+				WC()->session->set( 'sst_cert_explicitly_cleared', true );
+			} else {
+				WC()->session->set( 'sst_cert_explicitly_cleared', false );
 			}
 
-			if ( $certificate_id !== WC()->session->get( 'sst_certificate_id' ) ) {
+			if ( $certificate_id !== $current_cert_id ) {
 				WC()->session->set( 'sst_certificate_id', $certificate_id );
 				WC()->session->set( 'sst_packages', array() ); // Clear cache on selection change
+				WC()->session->set( 'sst_new_certificate_state', '' );
 			}
-		} else if ( is_null( WC()->session->sst_certificate_id ) ) {
-			WC()->session->set(
-				'sst_certificate_id',
-				$this->get_default_certificate_id()
-			);
+		} else {
+			$is_cleared = (bool) WC()->session->get( 'sst_cert_explicitly_cleared', false );
+
+			if ( '' === $current_cert_id && ! $is_cleared ) {
+				$default_id = SST_Certificates::get_checkout_certificate_id( $this->get_default_certificate_id() );
+				if ( ! empty( $default_id ) ) {
+					WC()->session->set( 'sst_certificate_id', $default_id );
+					WC()->session->set( 'sst_packages', array() );
+				}
+			}
 		}
 
 		// Ensure SST packages are initialized in session
@@ -622,7 +873,20 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @since 7.0.0
 	 */
 	public function get_certificate_id() {
-		return WC()->session->get( 'sst_certificate_id', '' );
+		if ( ! WC()->session ) {
+			return '';
+		}
+
+		$selection      = WC()->session->get( 'sst_certificate_id', '' );
+		$certificate_id = SST_Certificates::get_checkout_certificate_id( $selection );
+
+		if ( $certificate_id !== $selection ) {
+			WC()->session->set( 'sst_certificate_id', $certificate_id );
+			WC()->session->set( 'sst_packages', array() );
+			WC()->session->set( 'sst_new_certificate_state', '' );
+		}
+
+		return $certificate_id;
 	}
 
 	/**
@@ -640,6 +904,10 @@ class SST_Checkout extends SST_Abstract_Cart {
 			return;
 		}
 
+		if ( ! $this->is_integration_active() ) {
+			return;
+		}
+
 		if ( 'yes' !== SST_Settings::get( 'show_rate_limit_notice', 'no' ) ) {
 			return;
 		}
@@ -647,7 +915,7 @@ class SST_Checkout extends SST_Abstract_Cart {
 		$rate_limit = new SST_Rate_Limit();
 
 		if ( $rate_limit->limit_reached() ) {
-			$message = __( 'Tax calculation is temporarily unavailable. Your order will continue without live tax estimation.', 'simple-sales-tax' );
+			$message = SST_Rate_Limit::get_notice_message();
 
 			if ( ! wc_has_notice( $message, 'notice' ) ) {
 				wc_add_notice( $message, 'notice' );
@@ -717,8 +985,8 @@ class SST_Checkout extends SST_Abstract_Cart {
 	protected function create_exemption_certificate( $data, $order ) {
 		$certificate = $data['certificate'] ?? [];
 
-		if ( ! $certificate ) {
-			return;
+		if ( ! is_array( $certificate ) || ! $certificate ) {
+			throw new Exception( __( 'Required exemption certificate fields are missing', 'simple-sales-tax' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
 		}
 
 		if ( $order->get_certificate_id() ) {
@@ -758,6 +1026,10 @@ class SST_Checkout extends SST_Abstract_Cart {
 					$purchaser
 				);
 
+				if ( ! SST_Certificates::is_valid_certificate_id( $certificate_id ) ) {
+					throw new Exception( __( 'TaxCloud did not return an exemption certificate ID.', 'simple-sales-tax' ) );
+				}
+
 				$order->set_certificate_id( $certificate_id );
 			} else {
 				$certificate = SST_Certificates::build_certificate(
@@ -775,7 +1047,9 @@ class SST_Checkout extends SST_Abstract_Cart {
 			}
 
 			// Do a tax lookup
-			$order->calculate_taxes();
+			if ( ! $order->calculate_taxes() ) {
+				throw new Exception( __( 'Unable to apply the exemption certificate. Please try again.', 'simple-sales-tax' ) );
+			}
 			$order->calculate_totals( false );
 		} catch ( Throwable $ex ) {
 			SST_Logger::add(
@@ -800,10 +1074,21 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @param WC_Order $wc_order Order object
 	 */
 	protected function process_checkout( $data, $wc_order ) {
-		$certificate_id = $data['certificate_id'] ?? '';
-		$order          = new SST_Order( $wc_order );
+		if ( ! $this->is_integration_active() ) {
+			return;
+		}
+
+		$order = new SST_Order( $wc_order );
+		SST_Addresses::save_order_verification( $wc_order, WC()->session->get( 'sst_address_verification', array() ) );
+
+		$certificate_id = SST_Certificates::get_checkout_certificate_id( $this->get_certificate_id() );
 
 		if ( 'new' === $certificate_id ) {
+			$errors = new WP_Error();
+			$this->validate_exemption_certificate( $data, $errors );
+			if ( $errors->has_errors() ) {
+				throw new Exception( esc_html( $errors->get_error_message() ) );
+			}
 			$this->create_exemption_certificate( $data, $order );
 			return;
 		}
@@ -811,11 +1096,26 @@ class SST_Checkout extends SST_Abstract_Cart {
 		// Ensure we save packages from the 'main' cart
 		$this->cart = new SST_Cart_Proxy( WC()->cart );
 
-		$order->set_certificate_id( $certificate_id );
-		$order->set_packages( $this->get_packages() );
+		$packages = $this->get_packages();
+		if ( $certificate_id ) {
+			$applied = false;
+			foreach ( $packages as $package ) {
+				if ( isset( $package['certificate_id'] ) && $certificate_id === $package['certificate_id'] ) {
+					$applied = true;
+					break;
+				}
+			}
+			if ( ! $applied ) {
+				$certificate_id = '';
+			}
+		}
 
-		// Fix tax totals for orders created via store API
-		if ( 'store-api' === $order->get_created_via() ) {
+		$order->set_certificate_id( $certificate_id );
+		$order->set_packages( $packages );
+
+		// Rebuild Store API lines only when TaxCloud calculates taxes. In Data
+		// Import, the order may already have taxes that are absent from the cart rates.
+		if ( 'data_mover' !== sst_integration_mode() && 'store-api' === $order->get_created_via() ) {
 			$order->remove_order_items( 'line_item' );
 			$order->remove_order_items( 'shipping' );
 			$order->remove_order_items( 'fee' );
@@ -888,6 +1188,15 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @since 5.0
 	 */
 	public function add_shipping_meta( $item, $package_key, $package ) {
+		if ( ! $this->is_integration_active() ) {
+			return;
+		}
+
+		if ( 'data_mover' === sst_integration_mode() ) {
+			$item->add_meta_data( '_sst_shipping_package_key', (string) $package_key, true );
+			return;
+		}
+
 		$shipping_tax = $this->get_package_shipping_tax( $package_key );
 
 		if ( $shipping_tax >= 0 ) {
@@ -909,12 +1218,12 @@ class SST_Checkout extends SST_Abstract_Cart {
 
 		$certificates = SST_Certificates::get_certificates_formatted();
 		$options      = array(
-			'none' => __( 'Select a exemption certificate', 'simple-sales-tax' ),
-			'new'  => __( 'Add new certificate', 'simple-sales-tax' ),
+			'none' => __( 'No certificate — do not apply a tax exemption', 'simple-sales-tax' ),
+			'new'  => __( 'Add a new certificate', 'simple-sales-tax' ),
 		);
 
 		foreach ( $certificates as $cert ) {
-			$options[ $cert['CertificateID'] ] = $cert['Description'];
+			$options[ $cert['CertificateID'] ] = $cert['CheckoutDescription'];
 		}
 
 		$selected = $this->get_certificate_id();
@@ -942,6 +1251,9 @@ class SST_Checkout extends SST_Abstract_Cart {
 	public function clear_session_data() {
 		WC()->session->set( 'sst_packages', array() );
 		WC()->session->set( 'sst_package_cache', array() );
+		WC()->session->set( 'sst_address_verification', array() );
+		WC()->session->set( 'sst_new_certificate_state', '' );
+		WC()->session->set( 'sst_cert_explicitly_cleared', false );
 
 		unset( WC()->session->sst_certificate_id );
 	}
@@ -951,13 +1263,66 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 *
 	 * @param array    $data   POST data.
 	 * @param WP_Error $errors Checkout errors.
+	 * @param bool     $placing_order Whether this request places an order.
 	 */
-	protected function validate_checkout( $data, $errors ) {
+	protected function validate_checkout( $data, $errors, $placing_order = true ) {
+		if ( ! $this->is_integration_active() ) {
+			return;
+		}
+
 		foreach ( $this->errors as $error_message ) {
 			$errors->add( 'tax', $error_message );
 		}
+		$this->validate_shipping_address( $errors );
 
+		if ( $placing_order ) {
+			$this->validate_rate_limit( $errors, $data );
+		}
 		$this->validate_exemption_certificate( $data, $errors );
+	}
+
+	/**
+	 * Require a quote for every current package when the lookup limit is reached.
+	 * Estimates may omit tax, but both checkout routes must stop before payment.
+	 *
+	 * @param WP_Error $errors Checkout errors.
+	 * @param array    $data   Submitted checkout data.
+	 */
+	protected function validate_rate_limit( $errors, $data = array() ) {
+		if (
+			'yes' !== SST_Settings::get( 'enable_taxcloud_rate_limit', 'no' )
+			|| 'data_mover' === sst_integration_mode()
+			|| WC()->session->get( 'is_tax_exempt', false )
+		) {
+			return;
+		}
+
+		$rate_limit = new SST_Rate_Limit();
+		if ( ! $rate_limit->limit_reached() ) {
+			return;
+		}
+
+		// Rebuild from the submitted cart/address instead of trusting stale session packages.
+		$this->cart = new SST_Cart_Proxy( WC()->cart );
+		// A new certificate has no quote yet. Its fields are still validated by
+		// validate_checkout() and it must be created successfully during processing.
+		if (
+			'new' === $this->get_certificate_id()
+			&& isset( $data['certificate'] ) && is_array( $data['certificate'] )
+			&& $this->new_certificate_covers_packages( $data['certificate']['ExemptState'] ?? '' )
+		) {
+			return;
+		}
+
+		foreach ( $this->do_lookup() as $package ) {
+			if ( empty( $package['response'] ) || is_wp_error( $package['response'] ) ) {
+				$errors->add(
+					'sst_tax_rate_limit',
+					__( 'Sales tax could not be calculated. Please try again later or contact the store.', 'simple-sales-tax' )
+				);
+				return;
+			}
+		}
 	}
 
 	/**
@@ -977,8 +1342,12 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @param WP_Error $errors Checkout errors.
 	 */
 	protected function validate_exemption_certificate( $data, $errors ) {
-		$certificate_id = $data['certificate_id'] ?? '';
-		$certificate    = $data['certificate'] ?? [];
+		if ( 'data_mover' === sst_integration_mode() ) {
+			return;
+		}
+
+		$certificate_id = $this->get_certificate_id();
+		$certificate    = isset( $data['certificate'] ) && is_array( $data['certificate'] ) ? $data['certificate'] : array();
 
 		if ( 'new' !== $certificate_id ) {
 			return;
@@ -1004,6 +1373,9 @@ class SST_Checkout extends SST_Abstract_Cart {
 				'value' => 'Other',
 			],
 		];
+		if ( 'v3' === sst_get_api_version() ) {
+			$required_fields['PurchaserExemptionReasonOtherValue'] = [];
+		}
 
 		foreach ( $required_fields as $field_key => $condition ) {
 			$required = true;
@@ -1013,13 +1385,27 @@ class SST_Checkout extends SST_Abstract_Cart {
 				$required    = $field_value === $condition['value'];
 			}
 
-			if ( $required && empty( $certificate[ $field_key ] ) ) {
+			$missing = empty( $certificate[ $field_key ] );
+			if ( 'v3' === sst_get_api_version() && 'PurchaserExemptionReasonOtherValue' === $field_key ) {
+				$missing = '' === trim( (string) ( $certificate[ $field_key ] ?? '' ) );
+			}
+
+			if ( $required && $missing ) {
 				$errors->add(
 					$field_key . '_required',
-					__( 'Required exemption certificate fields are missing', 'simple-sales-tax' )
+					'PurchaserExemptionReasonOtherValue' === $field_key
+						? __( 'Please enter the exemption reason description.', 'simple-sales-tax' )
+						: __( 'Required exemption certificate fields are missing', 'simple-sales-tax' )
 				);
 				break;
 			}
+		}
+
+		if ( ! $errors->has_errors() && ! $this->new_certificate_covers_packages( $certificate['ExemptState'] ) ) {
+			$errors->add(
+				'certificate_state_mismatch',
+				__( 'The exemption certificate state must match every destination in this order.', 'simple-sales-tax' )
+			);
 		}
 	}
 
@@ -1066,9 +1452,13 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @return bool True if package is valid, false otherwise.
 	 */
 	protected function is_package_valid( $package ) {
+		if ( ! is_array( $package ) ) {
+			return false;
+		}
+
 		// Check if package has required keys
 		$required_keys = array( 'cart_items', 'customer_id' );
-		
+
 		foreach ( $required_keys as $key ) {
 			if ( ! isset( $package[ $key ] ) ) {
 				return false;
@@ -1080,8 +1470,8 @@ class SST_Checkout extends SST_Abstract_Cart {
 			return false;
 		}
 
-		// Check if customer_id is valid
-		if ( empty( $package['customer_id'] ) ) {
+		// Check if customer_id is valid (0 is valid for guest users)
+		if ( ! is_numeric( $package['customer_id'] ) && empty( $package['customer_id'] ) ) {
 			return false;
 		}
 
@@ -1163,6 +1553,10 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @param WP_REST_Request $request Request
 	 */
 	public function handle_checkout( $order, $request ) {
+		if ( ! $this->is_integration_active() ) {
+			return;
+		}
+
 		$extension_data = $request->get_param( 'extensions' );
 		$data           = isset( $extension_data['simple-sales-tax'] ) ? $extension_data['simple-sales-tax'] : array();
 
@@ -1171,7 +1565,7 @@ class SST_Checkout extends SST_Abstract_Cart {
 		}
 
 		$error = new WP_Error();
-		$this->validate_checkout( $data, $error );
+		$this->validate_checkout( $data, $error, 'POST' === $request->get_method() );
 
 		if ( $error->has_errors() ) {
 			throw new RouteException(
@@ -1192,7 +1586,7 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @since 8.4.3
 	 */
 	public function add_co_excise_tax_fee( $cart ) {
-		if ( $cart->is_empty() ) {
+		if ( ! $this->is_integration_active() || $cart->is_empty() ) {
 			return;
 		}
 

@@ -22,11 +22,12 @@ class SST_Order_Controller {
 	 */
 	public function __construct() {
 		add_action( 'woocommerce_order_status_completed', array( $this, 'capture_order' ), 10, 2 );
+		add_action( 'woocommerce_order_status_processing', array( $this, 'capture_processing_order' ), 10, 2 );
 		add_action( 'woocommerce_refund_created', array( $this, 'refund_order' ), 10, 2 );
-		add_action( 'woocommerce_payment_complete', array( $this, 'maybe_capture_order' ) );
 		add_filter( 'woocommerce_hidden_order_itemmeta', array( $this, 'hide_order_item_meta' ) );
 		add_filter( 'woocommerce_order_item_get_taxes', array( $this, 'fix_shipping_tax_issue' ), 10, 2 );
 		add_action( 'woocommerce_before_order_object_save', array( $this, 'save_db_version' ) );
+		add_action( 'woocommerce_new_order', array( $this, 'add_address_verification_notes' ), 10, 2 );
 		add_action(
 			'woocommerce_order_after_calculate_totals',
 			array( $this, 'calculate_order_tax' ),
@@ -46,6 +47,14 @@ class SST_Order_Controller {
 		);
 	}
 
+	/** Flush verification notes after an admin/REST order first receives an ID. */
+	public function add_address_verification_notes( $order_id, $order ) {
+		$outcomes = $order->get_meta( '_sst_shipping_address_verification', true );
+		if ( is_array( $outcomes ) && $outcomes ) {
+			SST_Addresses::save_order_verification( $order, $outcomes );
+		}
+	}
+
 	/**
 	 * When an order is completed, mark it as captured in TaxCloud.
 	 *
@@ -58,8 +67,48 @@ class SST_Order_Controller {
 	 * @since 5.0
 	 */
 	public function capture_order( $_order_id, $order ) {
+		$trigger = SST_Settings::get_capture_trigger();
+		if ( 'completed' !== $trigger && 'both' !== $trigger ) {
+			return false;
+		}
+
+		return $this->capture_order_for_trigger( $order, __( 'order_status_completed: Capturing order.', 'simple-sales-tax' ) );
+	}
+
+	/**
+	 * When an order is processing, mark it as captured in TaxCloud if configured.
+	 *
+	 * @param int      $_order_id Order ID - unused.
+	 * @param WC_Order $order     Order object.
+	 *
+	 * @return bool True on success, false on failure.
+	 *
+	 * @throws Exception If capture fails.
+	 */
+	public function capture_processing_order( $_order_id, $order ) {
+		$trigger = SST_Settings::get_capture_trigger();
+		if ( 'processing' !== $trigger && 'both' !== $trigger ) {
+			return false;
+		}
+
+		return $this->capture_order_for_trigger( $order, __( 'order_status_processing: Capturing order.', 'simple-sales-tax' ) );
+	}
+
+	/**
+	 * Capture the order for the selected trigger.
+	 *
+	 * @param WC_Order $order       Order object.
+	 * @param string   $log_message Message to log before capture.
+	 *
+	 * @return bool True on success, false on failure.
+	 */
+	protected function capture_order_for_trigger( $order, $log_message ) {
 		// Disable integration
-		if ( 'yes' === SST_Settings::get( 'disable_integration' ) ) {
+		if (
+			'yes' === SST_Settings::get( 'disable_integration' )
+			|| empty( SST_Settings::get( 'tc_id' ) )
+			|| empty( SST_Settings::get( 'tc_key' ) )
+		) {
 			SST_Logger::order_log( __( 'Integration disabled. Skipping order capture.', 'simple-sales-tax' ), $order->get_id() );
 			return false;
 		}
@@ -67,7 +116,7 @@ class SST_Order_Controller {
 		$sst_order = new SST_Order( $order );
 
 		// Logging
-		SST_Logger::order_log( __( 'order_status_completed: Capturing order.', 'simple-sales-tax' ), $order->get_id() );
+		SST_Logger::order_log( $log_message, $order->get_id() );
 
 		return $sst_order->do_capture();
 	}
@@ -105,32 +154,6 @@ class SST_Order_Controller {
 		}
 
 		return $result;
-	}
-
-	/**
-	 * If the "Capture Orders Immediately" option is enabled, capture orders
-	 * when payment is received.
-	 *
-	 * @param int $order_id ID of order for which payment was just received.
-	 *
-	 * @throws Exception If attempt to capture order fails.
-	 * @since 5.0
-	 */
-	public function maybe_capture_order( $order_id ) {
-		// Disable integration
-		if ( 'yes' === SST_Settings::get( 'disable_integration' ) ) {
-			SST_Logger::order_log( __( 'Integration disabled. Skipping order capture.', 'simple-sales-tax' ), $order_id );
-			return;
-		}
-
-		if ( 'yes' === SST_Settings::get( 'capture_immediately' ) ) {
-			$order = new SST_Order( $order_id );
-
-			// Logging
-			SST_Logger::order_log( __( 'payment_complete: Capturing order.', 'simple-sales-tax' ), $order->get_id() );
-
-			$order->do_capture();
-		}
 	}
 
 	/**
@@ -197,7 +220,11 @@ class SST_Order_Controller {
 		}
 
 		// Disable integration
-		if ( 'yes' === SST_Settings::get( 'disable_integration' ) ) {
+		if (
+			'yes' === SST_Settings::get( 'disable_integration' )
+			|| empty( SST_Settings::get( 'tc_id' ) )
+			|| empty( SST_Settings::get( 'tc_key' ) )
+		) {
 			SST_Logger::order_log( __( 'Integration disabled. Skipping order tax calculation.', 'simple-sales-tax' ), $order->get_id() );
 			return;
 		}
@@ -216,6 +243,8 @@ class SST_Order_Controller {
 			&& 'rest-api' === $order->get_created_via()
 			&& $and_taxes
 		);
+
+		$should_calculate = $and_taxes && apply_filters( 'sst_should_calculate_order_tax', $should_calculate, $order );
 
 		// Logging
 		SST_Logger::order_log( __( 'Calculating order tax.', 'simple-sales-tax' ), $order->get_id(), $should_calculate );
@@ -261,6 +290,12 @@ class SST_Order_Controller {
 	 * @param int $order_id Order post ID.
 	 */
 	public function save_certficiate( $order_id ) {
+		// Disabled certificate selectors are omitted from the admin form. Saving
+		// another field must not remove the order's existing exemption.
+		if ( ! isset( $_POST['exempt_cert'] ) ) {
+			return;
+		}
+
 		$order       = new SST_Order( $order_id );
 		$is_editable = 'pending' === $order->get_taxcloud_status();
 
@@ -268,9 +303,44 @@ class SST_Order_Controller {
 			return;
 		}
 
-		$certificate_id = sanitize_text_field(
-			wp_unslash( $_POST['exempt_cert'] ?? '' )
-		);
+		// Order editing alone does not grant access to the customer's certificates.
+		$customer_id = (int) $order->get_customer_id();
+		$can_manage  = $customer_id
+			? SST_Certificates::current_user_can_manage_certificates( $customer_id )
+			: ( current_user_can( 'manage_options' ) || current_user_can( 'manage_woocommerce' ) );
+		if ( ! $can_manage ) {
+			return;
+		}
+
+		$certificate_id = wp_unslash( $_POST['exempt_cert'] ?? '' ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		if ( 'none' === $certificate_id ) {
+			$certificate_id = '';
+		}
+		if ( '' !== $certificate_id && SST_SINGLE_PURCHASE_CERT_ID !== $certificate_id && ! SST_Certificates::is_valid_certificate_id( $certificate_id ) ) {
+			return;
+		}
+		if ( $certificate_id && SST_SINGLE_PURCHASE_CERT_ID !== $certificate_id ) {
+			if ( 'data_mover' === sst_integration_mode() ) {
+				// Imported checkout packages have no certificate selection. Check
+				// ownership here and let capture validate each destination.
+				if ( $customer_id < 1 || ! SST_Certificates::get_certificate( $certificate_id, $customer_id ) ) {
+					return;
+				}
+			}
+			$packages = 'data_mover' === sst_integration_mode() ? array() : $order->get_packages();
+			if ( $packages ) {
+				$applied = false;
+				foreach ( $packages as $package ) {
+					if ( isset( $package['certificate_id'] ) && $certificate_id === $package['certificate_id'] ) {
+						$applied = true;
+						break;
+					}
+				}
+				if ( ! $applied ) {
+					$certificate_id = '';
+				}
+			}
+		}
 		$order->set_certificate_id( $certificate_id );
 		$order->save();
 	}

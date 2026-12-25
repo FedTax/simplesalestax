@@ -4,9 +4,6 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit; // Exit if accessed directly.
 }
 
-use \TaxCloud\ExemptionCertificateBase;
-use \TaxCloud\ExemptionCertificate;
-
 /**
  * Abstract Cart.
  *
@@ -62,6 +59,31 @@ abstract class SST_Abstract_Cart {
 	}
 
 	/**
+	 * Check whether TaxCloud API credentials are configured.
+	 *
+	 * @return bool
+	 */
+	protected function has_api_credentials() {
+		$this->api_id  = SST_Settings::get( 'tc_id' );
+		$this->api_key = SST_Settings::get( 'tc_key' );
+
+		return ! empty( $this->api_id ) && ! empty( $this->api_key );
+	}
+
+	/**
+	 * Check whether TaxCloud integration is enabled and configured.
+	 *
+	 * @return bool
+	 */
+	protected function is_integration_active() {
+		if ( 'yes' === SST_Settings::get( 'disable_integration', 'no' ) ) {
+			return false;
+		}
+
+		return $this->has_api_credentials();
+	}
+
+	/**
 	 * Perform a tax lookup and update the sales tax for all items.
 	 *
 	 * @return bool True on success, false on error.
@@ -75,13 +97,13 @@ abstract class SST_Abstract_Cart {
 			return false;
 		}
 
-		$this->reset_taxes();
-
 		// No API Login ID or API Key? Bail.
-		if ( empty( $this->api_id ) || empty( $this->api_key ) ) {
+		if ( ! $this->has_api_credentials() ) {
 			SST_Logger::add( __( 'API Login ID or API Key is empty. Skipping lookup.', 'simple-sales-tax' ) );
 			return false;
 		}
+
+		$this->reset_taxes();
 
 		// Perform tax lookup(s).
 		foreach ( $this->do_lookup() as $package ) {
@@ -105,7 +127,12 @@ abstract class SST_Abstract_Cart {
 				$cart_items = $package['cart_items'];
 
 				foreach ( $cart_items as $index => $item ) {
-					$tax_total = $tax_totals[ $index ];
+					$tax_total = is_array( $tax_totals ) ? ( $tax_totals[ $index ] ?? null ) : null;
+					// A missing or invalid amount is different from a valid zero-tax quote.
+					if ( ! is_numeric( $tax_total ) || ! is_finite( (float) $tax_total ) ) {
+						continue;
+					}
+
 					switch ( $item['type'] ) {
 						case 'shipping':
 							$this->set_shipping_tax(
@@ -162,7 +189,7 @@ abstract class SST_Abstract_Cart {
 		$packages = array();
 		$data_mover = SST_Settings::get( 'data_mover' );
 
-		foreach ( $this->create_packages() as $package ) {
+		foreach ( $this->create_packages() as $key => $package ) {
 			if ( ! $this->should_do_lookup( $package ) ) {
 				continue;
 			}
@@ -184,18 +211,34 @@ abstract class SST_Abstract_Cart {
 				continue;
 			}
 
-			$package['request'] = $this->get_lookup_for_package( $package );
+			$data_mover = SST_Settings::get( 'data_mover', false );
+			if ( $data_mover || 'v3' !== sst_get_api_version() ) {
+				$package['request'] = $this->get_lookup_for_package( $package );
+			}
 
 			$hash          		= $this->get_package_hash( $package );
 			$saved_package 		= $this->get_saved_package( $hash );
 			$force_tax_lookup	= SST_Settings::get( 'force_tax_lookup' );
 
+			if ( ! $data_mover ) {
+				// A skipped lookup is not a tax quote, even if an older request cached it.
+				if ( empty( $saved_package['response'] ) ) {
+					$saved_package = false;
+				} elseif ( 'yes' === $force_tax_lookup && ! is_wp_error( $saved_package['response'] ) ) {
+					// Keep a usable quote when a forced refresh would exceed the limit.
+					$rate_limit = new SST_Rate_Limit();
+					if ( $rate_limit->limit_reached() ) {
+						$force_tax_lookup = 'no';
+					}
+				}
+			}
+
 			if ( 'yes' === $force_tax_lookup || false === $saved_package ) {
 				$saved_package = $this->compress_package_data(
-					$this->do_package_lookup( $package )
+					$this->do_package_lookup( $package, $key )
 				);
 
-				if ( $saved_package ) {
+				if ( $saved_package && ( $data_mover || ! empty( $saved_package['response'] ) ) ) {
 					$this->save_package( $hash, $saved_package );
 				}
 			} else {
@@ -207,7 +250,7 @@ abstract class SST_Abstract_Cart {
 			}
 		}
 
-		if ( apply_filters( 'wootax_save_packages_for_capture', true ) ) {
+		if ( apply_filters( 'wootax_save_packages_for_capture', true, $this ) ) {
 			$this->set_packages( $packages );
 		}
 
@@ -218,10 +261,11 @@ abstract class SST_Abstract_Cart {
 	 * Perform a tax lookup for a shipping package.
 	 *
 	 * @param array $package Package to perform tax lookup for.
+	 * @param mixed $key     Package key.
 	 *
 	 * @return array Updated package.
 	 */
-	protected function do_package_lookup( $package ) {
+	protected function do_package_lookup( $package, $key = null ) {
 		// Skip lookup if real-time tax calculation is disabled. [Data Import Mode]
 		if ( 'data_mover' === sst_integration_mode() ) {
 			SST_Logger::add( __( 'Real-time tax calculation is disabled. Skipping lookup.', 'simple-sales-tax' ) );
@@ -235,17 +279,73 @@ abstract class SST_Abstract_Cart {
 			return $package;
 		}
 
-		try {
-			$package['response'] = TaxCloud()->Lookup( $package['request'] );
-			$package['cart_id']  = key( $package['response'] );
+		// If V3
+		if ( 'v3' === sst_get_api_version() ) {
+			$package = $this->do_v3_package_lookup( $package, $key, $rate_limit );
+			return $package;
+		}
 
+		// Can remove below when all integration will use v3 only
+		try {
 			$rate_limit->increment_count();
 
+			$package['response'] = TaxCloud()->Lookup( $package['request'] );
+
+			if ( ! is_array( $package['response'] ) || empty( $package['response'] ) ) {
+				throw new UnexpectedValueException(
+					__( 'TaxCloud returned an invalid lookup response.', 'simple-sales-tax' )
+				);
+			}
+
+			$package['cart_id']  = key( $package['response'] );
+
 			SST_Logger::debug( __( 'Tax lookup response:', 'simple-sales-tax' ), $package );
-		} catch ( Exception $ex ) {
+		} catch ( Throwable $ex ) {
 			$package['response'] = new WP_Error( 'lookup_error', $ex->getMessage() );
 			// Logging.
 			SST_Logger::debug( __( 'Tax lookup failed. Exception:', 'simple-sales-tax' ), $ex );
+		}
+
+		return $package;
+	}
+
+	/**
+	 * Perform a V3 tax lookup for a shipping package.
+	 *
+	 * @param array          $package    Package to perform tax lookup for.
+	 * @param mixed          $key        Package key.
+	 * @param SST_Rate_Limit $rate_limit Rate limit object.
+	 *
+	 * @return array Updated package.
+	 * @since 8.4.7
+	 */
+	protected function do_v3_package_lookup( $package, $key, $rate_limit ) {
+		$carts_api = new TaxCloud_V3\Carts();
+
+		try {
+			$request = $this->get_v3_lookup_for_package( $package, $key );
+			// Failed lookup attempts consume the limit just like V1 requests.
+			$rate_limit->increment_count();
+			$response = $carts_api->calculate_tax( $request );
+
+			if ( is_wp_error( $response ) ) {
+				throw new Exception( $response->get_error_message() );
+			}
+
+			if ( ! is_array( $response ) || empty( $response ) ) {
+				throw new UnexpectedValueException(
+					__( 'TaxCloud returned an invalid lookup response.', 'simple-sales-tax' )
+				);
+			}
+
+			$package['response'] = $this->prepare_v3_response( $response, $request );
+			$package['cart_id']  = key( $package['response'] );
+
+			SST_Logger::debug( __( 'TaxCloud V3 lookup response:', 'simple-sales-tax' ), $package );
+		} catch ( Throwable $ex ) {
+			$package['response'] = new WP_Error( 'lookup_error', $ex->getMessage() );
+			// Logging.
+			SST_Logger::debug( __( 'TaxCloud V3 lookup failed. Exception:', 'simple-sales-tax' ), $ex );
 		}
 
 		return $package;
@@ -256,7 +356,7 @@ abstract class SST_Abstract_Cart {
 	 *
 	 * @param array $package Package to construct Lookup request for.
 	 *
-	 * @return TaxCloud\Request\Lookup
+	 * @return TaxCloud\Request\Lookup|array
 	 * @since 5.0
 	 */
 	protected function get_lookup_for_package( &$package ) {
@@ -269,7 +369,9 @@ abstract class SST_Abstract_Cart {
 		/* Add products */
 		foreach ( $package['contents'] as $cart_id => $item ) {
 			$line_total       = $item['line_total'];
-			$discounted_price = round( $line_total / $item['quantity'], wc_get_price_decimals() );
+			$discounted_price = $data_mover && $item['quantity'] <= 0
+				? 0.0
+				: round( $line_total / $item['quantity'], wc_get_price_decimals() );
 
 			/* Set quantity and price according to 'Tax Based On' setting. */
 			if ( 'line-subtotal' === $based_on ) {
@@ -294,18 +396,20 @@ abstract class SST_Abstract_Cart {
 			);
 
 			// V3: Data Mover Mode.
-			if( $data_mover ) {
+			if ( $data_mover ) {
 				// Calculate tax rate
-				$tax_rate = $item['line_tax'] / $price;
+				$line_tax = isset( $item['line_tax'] ) ? (float) $item['line_tax'] : 0.0;
+				$taxable_amount = $price * $quantity;
+				$tax_rate = ( $taxable_amount > 0 ) ? ( $line_tax / $taxable_amount ) : 0.0;
 
 				$v3_data = new TaxCloud_V3\Model\CartItem( array(
-					'index' => count( $cart_items ),
+					'index' => count( $cart_items ) - 1,
 					'itemId' => $item['variation_id'] ? $item['variation_id'] : $item['product_id'],
 					'price' => $price,
 					'quantity' => $quantity,
 					'tax' => array(
-						'amount' => number_format( $item['line_tax'], 2 ),
-						'rate' => number_format( $tax_rate, 2 )
+						'amount' => round( $line_tax, 2 ),
+						'rate' => $tax_rate,
 					),
 					'tic' => $tic,
 				) );
@@ -330,15 +434,18 @@ abstract class SST_Abstract_Cart {
 			);
 
 			// V3: Data Mover Mode.
-			if( $data_mover ) {
+			if ( $data_mover ) {
+				$fee_tax = isset( $fee->tax ) ? (float) $fee->tax : 0.0;
+				$fee_price = (float) apply_filters( 'wootax_fee_price', $fee->amount, $fee );
+
 				$v3_data = new TaxCloud_V3\Model\CartItem( array(
-					'index' => count( $cart_items ),
+					'index' => count( $cart_items ) - 1,
 					'itemId' => $fee->id,
-					'price' => apply_filters( 'wootax_fee_price', $fee->amount, $fee ),
+					'price' => $fee_price,
 					'quantity' => 1,
 					'tax' => array(
-						'amount' => 0,
-						'rate' => 0
+						'amount' => round( $fee_tax, 2 ),
+						'rate' => $fee_price > 0 ? $fee_tax / $fee_price : 0.0,
 					),
 					'tic' => apply_filters( 'wootax_fee_tic', SST_DEFAULT_FEE_TIC, $fee ),
 				) );
@@ -368,15 +475,19 @@ abstract class SST_Abstract_Cart {
 			);
 
 			// V3: Data Mover Mode.
-			if( $data_mover ) {
+			if ( $data_mover ) {
+				$shipping_price = (float) apply_filters( 'wootax_shipping_price', $shipping_rate->cost, $shipping_rate );
+				$shipping_taxes = method_exists( $shipping_rate, 'get_taxes' ) ? $shipping_rate->get_taxes() : array();
+				$shipping_tax   = is_array( $shipping_taxes ) ? (float) array_sum( $shipping_taxes ) : 0.0;
+
 				$v3_data = new TaxCloud_V3\Model\CartItem( array(
-					'index' => count( $cart_items ),
+					'index' => count( $cart_items ) - 1,
 					'itemId' => SST_SHIPPING_ITEM,
-					'price' => apply_filters( 'wootax_shipping_price', $shipping_rate->cost, $shipping_rate ),
+					'price' => $shipping_price,
 					'quantity' => 1,
 					'tax' => array(
-						'amount' => 0,
-						'rate' => 0
+						'amount' => round( $shipping_tax, 2 ),
+						'rate' => $shipping_price > 0 ? $shipping_tax / $shipping_price : 0.0,
 					),
 					'tic' => sst_get_shipping_tic( $shipping_rate->method_id ),
 				) );
@@ -390,8 +501,29 @@ abstract class SST_Abstract_Cart {
 			);
 		}
 
+		// TaxCloud's legacy Lookup can honor an explicitly supplied certificate ID
+		// outside its covered states. Check the effective destination of each
+		// package before sending that ID (including local pickup and virtual goods).
+		if (
+			$package['certificate'] instanceof TaxCloud\ExemptionCertificateBase
+			&& ! SST_Certificates::certificate_covers_state(
+				$package['certificate'],
+				$package['destination']->getState(),
+				$package['user']['ID']
+			)
+		) {
+			SST_Logger::add(
+				__( 'Exemption certificate does not cover this package destination. Calculating tax without it.', 'simple-sales-tax' ),
+				array(
+					'certificate_id' => $package['certificate']->getCertificateID(),
+					'state'          => $package['destination']->getState(),
+				)
+			);
+			$package['certificate'] = null;
+		}
+
 		/* Build Lookup */
-		if( $data_mover ) {
+		if ( $data_mover ) {
 			/**
 			 * V3: Data Mover Mode - Prepare request as array.
 			 * @since 8.4.1
@@ -406,19 +538,260 @@ abstract class SST_Abstract_Cart {
 			);
 		} else {
 			$request = new TaxCloud\Request\Lookup(
-					$this->api_id,
-					$this->api_key,
-					$package['user']['ID'],
-					null,
-					$cart_items,
-					$package['origin'],
-					$package['destination'],
-					$local_delivery,
-					$package['certificate']
+				$this->api_id,
+				$this->api_key,
+				$package['user']['ID'],
+				null,
+				$cart_items,
+				$package['origin'],
+				$package['destination'],
+				$local_delivery,
+				$package['certificate']
 			);
 		}
 
 		return $request;
+	}
+
+	/**
+	 * Generate a V3 Lookup request for a given package.
+	 *
+	 * @param array $package Package to construct Lookup request for.
+	 * @param mixed $key     Package key.
+	 *
+	 * @return array
+	 * @since 8.4.7
+	 */
+	protected function get_v3_lookup_for_package( &$package, $key ) {
+		// Apply the same destination-state restriction as the legacy lookup.
+		// Admin orders store V3 exemption models; checkout uses SDK certificates.
+		if ( null !== $package['certificate'] ) {
+			$certificate = $package['certificate'];
+			if ( ! $certificate instanceof \TaxCloud\ExemptionCertificateBase ) {
+				$certificate_id = is_object( $certificate ) && method_exists( $certificate, 'getCertificateID' )
+					? $certificate->getCertificateID()
+					: ( is_array( $certificate ) ? ( $certificate['exemptionId'] ?? '' ) : '' );
+				$certificate = new \TaxCloud\ExemptionCertificateBase( $certificate_id );
+			}
+
+			if ( ! SST_Certificates::certificate_covers_state( $certificate, $package['destination']->getState(), $package['user']['ID'] ) ) {
+				SST_Logger::add( __( 'Exemption certificate does not cover this package destination. Calculating tax without it.', 'simple-sales-tax' ) );
+				$package['certificate'] = null;
+			}
+		}
+
+		$cart_id  = $this->get_package_order_id( $key, $package );
+		$items    = array();
+		$index    = 0;
+		$based_on = SST_Settings::get( 'tax_based_on' );
+
+		foreach ( $package['contents'] as $item ) {
+			$line_total = $item['line_total'];
+			$qty        = $item['quantity'];
+
+			/* Mirror the tax_based_on logic from the v1 lookup path. */
+			if ( 'line-subtotal' === $based_on ) {
+				$price    = $line_total;
+				$quantity = 1;
+			} else {
+				/* Guard against division-by-zero (PHP 8 throws DivisionByZeroError). */
+				$price    = $qty > 0 ? round( $line_total / $qty, wc_get_price_decimals() ) : 0.0;
+				$quantity = $qty;
+			}
+
+			$price = apply_filters( 'wootax_product_price', $price, $item['data'], $item );
+
+			$items[] = array(
+				'index'    => $index++,
+				'itemId'   => (string) ( $item['variation_id'] ? $item['variation_id'] : $item['product_id'] ),
+				'price'    => (float) $price,
+				'quantity' => (float) $quantity,
+				'tic'      => (int) SST_Product::get_tic( $item['product_id'], $item['variation_id'] ),
+			);
+		}
+
+		foreach ( $package['fees'] as $fee ) {
+			$items[] = array(
+				'index'    => $index++,
+				'itemId'   => (string) $fee->id,
+				'price'    => (float) apply_filters( 'wootax_fee_price', $fee->amount, $fee ),
+				'quantity' => 1.0,
+				'tic'      => (int) apply_filters( 'wootax_fee_tic', SST_DEFAULT_FEE_TIC, $fee ),
+			);
+		}
+
+		$local_delivery = false;
+
+		if ( ! is_null( $package['shipping'] ) ) {
+			$local_delivery = SST_Shipping::is_local_delivery( $package['shipping']->method_id );
+
+			$items[] = array(
+				'index'    => $index++,
+				'itemId'   => SST_SHIPPING_ITEM,
+				'price'    => (float) apply_filters( 'wootax_shipping_price', $package['shipping']->cost, $package['shipping'] ),
+				'quantity' => 1.0,
+				'tic'      => (int) sst_get_shipping_tic( $package['shipping']->method_id ),
+			);
+		}
+
+		$cart = array(
+			'cartId'           => $cart_id,
+			'customerId'       => 'customer-' . $package['user']['ID'],
+			'currencyCode'     => get_woocommerce_currency(),
+			'deliveredBySeller' => $local_delivery,
+			'destination'      => array(
+				'city'        => $package['destination']->getCity(),
+				'countryCode' => method_exists( $package['destination'], 'getCountryCode' ) ? $package['destination']->getCountryCode() : 'US',
+				'line1'       => $package['destination']->getAddress1(),
+				'line2'       => $package['destination']->getAddress2(),
+				'state'       => $package['destination']->getState(),
+				'zip'         => method_exists( $package['destination'], 'getZip' ) ? $package['destination']->getZip() : $package['destination']->getZip5(),
+			),
+			'origin'           => array(
+				'city'        => $package['origin']->getCity(),
+				'countryCode' => method_exists( $package['origin'], 'getCountryCode' ) ? $package['origin']->getCountryCode() : 'US',
+				'line1'       => $package['origin']->getAddress1(),
+				'line2'       => $package['origin']->getAddress2(),
+				'state'       => $package['origin']->getState(),
+				'zip'         => method_exists( $package['origin'], 'getZip' ) ? $package['origin']->getZip() : $package['origin']->getZip5(),
+			),
+			'lineItems'        => $items,
+		);
+
+		if ( ! is_null( $package['certificate'] ) ) {
+			$certificate    = $package['certificate'];
+			$certificate_id = '';
+
+			if ( is_object( $certificate ) && method_exists( $certificate, 'getCertificateID' ) ) {
+				$certificate_id = $certificate->getCertificateID();
+			} elseif ( is_object( $certificate ) && method_exists( $certificate, 'getCertificateId' ) ) {
+				$certificate_id = $certificate->getCertificateId();
+			} elseif ( is_array( $certificate ) && ! empty( $certificate['exemptionId'] ) ) {
+				$certificate_id = $certificate['exemptionId'];
+			}
+
+			if ( empty( $certificate_id ) && is_object( $certificate ) && method_exists( $certificate, 'getDetail' ) ) {
+				try {
+					$user_id = isset( $package['user']['ID'] ) ? $package['user']['ID'] : 0;
+					$certificate_id = SST_Certificates::add_certificate_object( $certificate, $user_id );
+
+					if ( empty( $certificate_id ) ) {
+						throw new UnexpectedValueException( __( 'TaxCloud did not return an exemption certificate ID.', 'simple-sales-tax' ) );
+					}
+
+					// The legacy SDK has no ID setter. Rebuild it with the registered
+					// ID before saving so subsequent lookups reuse the same certificate.
+					$certificate_data = $certificate->jsonSerialize();
+					$certificate_data['CertificateID'] = $certificate_id;
+					$certificate = \TaxCloud\ExemptionCertificate::fromArray( $certificate_data );
+					$package['certificate'] = $certificate;
+
+					if ( ! empty( $certificate_id ) && is_a( $this, 'SST_Order' ) ) {
+						$this->set_single_purchase_certificate( $certificate );
+						$this->save();
+					}
+				} catch ( Exception $ex ) {
+					SST_Logger::add( 'Failed to register single-purchase certificate in V3: ' . $ex->getMessage() );
+					throw $ex;
+				}
+			}
+
+			if ( ! empty( $certificate_id ) ) {
+				$cart['exemption'] = array(
+					'exemptionId' => $certificate_id,
+				);
+			} else {
+				SST_Logger::add( 'Skipping V3 exemption payload because certificate ID is empty.' );
+			}
+		}
+
+		return array(
+			'items' => array( $cart ),
+		);
+	}
+
+	/**
+	 * Prepare V3 response for use by calculate_taxes.
+	 *
+	 * @param array $response V3 API response.
+	 * @param array $request  Original V3 lookup request.
+	 *
+	 * @return array
+	 * @throws UnexpectedValueException If the response omits or changes the requested cart/lines.
+	 * @since 8.4.7
+	 */
+	protected function prepare_v3_response( $response, $request ) {
+		$invalid_response = __( 'TaxCloud returned an invalid lookup response.', 'simple-sales-tax' );
+		$expected_cart    = $request['items'][0];
+
+		// A package lookup submits one cart. Never accept an empty, unrelated,
+		// or partial successful response as a zero-tax quote.
+		if ( ! isset( $response['items'] ) || ! is_array( $response['items'] ) || 1 !== count( $response['items'] ) ) {
+			throw new UnexpectedValueException( $invalid_response ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
+		}
+
+		$cart = reset( $response['items'] );
+		if ( ! is_array( $cart ) || ( $cart['cartId'] ?? null ) !== $expected_cart['cartId']
+			|| ! isset( $cart['lineItems'] ) || ! is_array( $cart['lineItems'] )
+			|| count( $cart['lineItems'] ) !== count( $expected_cart['lineItems'] ) ) {
+			throw new UnexpectedValueException( $invalid_response ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
+		}
+
+		$expected_indices = array_fill_keys( array_column( $expected_cart['lineItems'], 'index' ), true );
+		$tax_amounts      = array();
+		foreach ( $cart['lineItems'] as $item ) {
+			$index  = is_array( $item ) ? ( $item['index'] ?? null ) : null;
+			$amount = is_array( $item ) ? ( $item['tax']['amount'] ?? null ) : null;
+			if ( ! ( is_int( $index ) || ( is_string( $index ) && ctype_digit( $index ) ) )
+				|| ! isset( $expected_indices[ $index ] ) || array_key_exists( $index, $tax_amounts )
+				|| ! is_numeric( $amount ) || ! is_finite( (float) $amount ) ) {
+				throw new UnexpectedValueException( $invalid_response ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
+			}
+			$tax_amounts[ $index ] = $amount;
+		}
+
+		return array( $cart['cartId'] => $tax_amounts );
+	}
+
+	/**
+	 * Get a unique ID for a package for use as a CartID in TaxCloud.
+	 *
+	 * Note: SST_Order overrides this method to return '{order_id}_{key}'
+	 * instead of an MD5 hash of the package contents and destination.
+	 * The cart-side lookup uses this MD5-based version, whereas the order-side
+	 * capture uses the override. This works properly because $package['cart_id']
+	 * is preserved through compress_package_data.
+	 *
+	 * @param mixed $key     Package key.
+	 * @param array $package Package data.
+	 * @return string ID.
+	 * @since 8.4.7
+	 */
+	protected function get_package_order_id( $key, $package ) {
+		$certificate_id = '';
+		if ( isset( $package['certificate'] ) && is_object( $package['certificate'] ) && method_exists( $package['certificate'], 'getCertificateID' ) ) {
+			$certificate_id = $package['certificate']->getCertificateID();
+
+			if ( empty( $certificate_id ) && method_exists( $package['certificate'], 'getDetail' ) ) {
+				$certificate_id = md5( wp_json_encode( $package['certificate']->getDetail() ) );
+			}
+		} else if ( isset( $package['certificate_id'] ) ) {
+			$certificate_id = $package['certificate_id'];
+		}
+
+		$session_customer_id = '';
+		if ( function_exists( 'WC' ) && WC()->session && method_exists( WC()->session, 'get_customer_id' ) ) {
+			$session_customer_id = WC()->session->get_customer_id();
+		}
+
+		return md5(
+			serialize( $package['contents'] ) .
+			serialize( $package['destination'] ) .
+			serialize( $key ) .
+			serialize( isset( $package['user']['ID'] ) ? $package['user']['ID'] : 0 ) .
+			serialize( $certificate_id ) .
+			serialize( $session_customer_id )
+		);
 	}
 
 	/**
@@ -437,30 +810,51 @@ abstract class SST_Abstract_Cart {
 
 		// Convert destination address to Address object.
 		try {
-			$destination = new TaxCloud\Address(
-				isset( $package['destination']['address_1'] ) ? $package['destination']['address_1'] : $package['destination']['address'],
-				$package['destination']['address_2'],
-				$package['destination']['city'],
-				$package['destination']['state'],
-				substr( $package['destination']['postcode'], 0, 5 )
-			);
+			if ( 'v3' === sst_get_api_version() ) {
+				$destination = new \TaxCloud_V3\Model\Address(
+					array(
+						'city'        => $package['destination']['city'],
+						'countryCode' => isset( $package['destination']['country'] ) ? $package['destination']['country'] : 'US',
+						'line1'       => isset( $package['destination']['address_1'] ) ? $package['destination']['address_1'] : $package['destination']['address'],
+						'line2'       => isset( $package['destination']['address_2'] ) ? $package['destination']['address_2'] : '',
+						'state'       => $package['destination']['state'],
+						'zip'         => $package['destination']['postcode'],
+					)
+				);
+			} else {
+				$destination = new TaxCloud\Address(
+					isset( $package['destination']['address_1'] ) ? $package['destination']['address_1'] : $package['destination']['address'],
+					isset( $package['destination']['address_2'] ) ? $package['destination']['address_2'] : '',
+					$package['destination']['city'],
+					$package['destination']['state'],
+					substr( $package['destination']['postcode'], 0, 5 ),
+					substr( preg_replace( '/[^0-9]/', '', $package['destination']['postcode'] ), 5, 4 ) ?: null
+				);
+			}
 			SST_Logger::add( __( 'Shipping destination verifying', 'simple-sales-tax' ), $destination );
 			// TODO: substr sometimes include trailing dash, e.g. 12345-
-			$package['destination'] = SST_Addresses::verify_address( $destination );
+			$package['destination'] = SST_Addresses::verify_address( $destination, $outcome );
+			$this->handle_address_verification( $outcome );
 		} catch ( Exception $ex ) {
+			if ( empty( $package['destination']['postcode'] ) ) {
+				$this->handle_address_verification( array(
+					'input_hash' => md5( wp_json_encode( $package['destination'] ) ),
+					'status'     => 'skipped',
+					'reason'     => 'missing_street_or_zip',
+					'changes'    => array(),
+				) );
+			}
 			SST_Logger::add( __( 'Shipping destination is not a verified address.', 'simple-sales-tax' ), $ex );
 			return array();
 		}
 
-		// If the 'origin' key is already set, we can assume that some upstream
-		// code (e.g. a marketplace integration) already split the packages by
-		// origin address. In this case, we just make sure all required keys are
-		// set and return the package as-is.
-		if ( isset( $package['origin'] ) && $package['origin'] instanceof SST_Origin_Address ) {
-			$origin_id              = $package['origin']->getID();
-			$packages[ $origin_id ] = $this->format_package( $package );
-
-			return $packages;
+		// Preserve packages with an explicit origin and shipping charges with
+		// no product lines. Numeric keys keep packages with the same origin
+		// distinct when the caller merges the results.
+		if ( ( isset( $package['origin'] ) && $package['origin'] instanceof SST_Origin_Address )
+			|| ( empty( $package['contents'] ) && ! empty( $package['shipping'] ) )
+		) {
+			return array( $this->format_package( $package ) );
 		}
 
 		// Split package into subpackages.
@@ -487,6 +881,8 @@ abstract class SST_Abstract_Cart {
 				$subpackage = array(
 					'origin'      => $origin,
 					'destination' => $package['destination'],
+					// Keep the order customer when an admin or background job recalculates tax.
+					'user'        => $package['user'] ?? null,
 				);
 
 				if ( isset( $package['shipping'] ) ) {
@@ -503,6 +899,9 @@ abstract class SST_Abstract_Cart {
 
 		return array_values( $packages );
 	}
+
+	/** Handle verification separately from tax errors; order calculations never block. */
+	protected function handle_address_verification( $outcome ) {}
 
 	/**
 	 * Formats a SST cart package, ensuring that all required fields are set
@@ -561,14 +960,14 @@ abstract class SST_Abstract_Cart {
 	 *  2) If there are multiple shipment origins, use one in the customer's state.
 	 *  3) If there are no origins in the customers state, use the first  origin.
 	 *
-	 * @param array            $item        Associative array with details about product.
-	 * @param TaxCloud\Address $destination Shipping destination address.
+	 * @param array  $item        Associative array with details about product.
+	 * @param object $destination Shipping destination address.
 	 *
 	 * @return SST_Origin_Address
 	 * @since 5.0
 	 */
 	protected function get_origin_for_product( $item, $destination ) {
-		$origins = SST_Product::get_origin_addresses( $item['product_id'] );
+		$origins = SST_Product::get_origin_addresses( $item['sst_origin_product_id'] ?? $item['product_id'] );
 		$origin  = null;
 
 		if ( ! empty( $origins ) ) {
@@ -594,6 +993,12 @@ abstract class SST_Abstract_Cart {
 	 * @since 7.0.2
 	 */
 	protected function is_origin_valid( $package ) {
+		$is_address_object = isset( $package['origin'] ) && (
+			'v3' === sst_get_api_version()
+				? SST_Addresses::is_address_object( $package['origin'] )
+				: $package['origin'] instanceof TaxCloud\Address
+		);
+
 		// Debug: Check if valid origin
 		SST_Logger::add(
 			__(
@@ -601,17 +1006,13 @@ abstract class SST_Abstract_Cart {
 				'simple-sales-tax'
 			),
 			array(
-				'isset' => isset( $package['origin'] ),
-				'type'  => is_a( $package['origin'], 'TaxCloud\Address' ),
-				'instanceof' => isset( $package['origin'] ) && $package['origin'] instanceof TaxCloud\Address,
+				'isset'             => isset( $package['origin'] ),
+				'type'              => isset( $package['origin'] ) && is_object( $package['origin'] ) ? get_class( $package['origin'] ) : null,
+				'is_address_object' => $is_address_object,
 			)
 		);
 
-		// Return
-		return (
-			isset( $package['origin'] ) &&
-			$package['origin'] instanceof TaxCloud\Address
-		);
+		return $is_address_object;
 	}
 
 	/**
@@ -678,7 +1079,9 @@ abstract class SST_Abstract_Cart {
 		// V3: Data Mover Mode.
 		$data_mover = SST_Settings::get( 'data_mover', false );
 		if ( $data_mover ) {
-			return ( new TaxCloud_V3\Model\CompressedPackage( $package ) )->get_package();
+			$package                = ( new TaxCloud_V3\Model\CompressedPackage( $package ) )->get_package();
+			$package['api_version'] = 'v3';
+			return $package;
 		}
 
 		$already_compressed = isset( $package['cart_items'] );
@@ -688,6 +1091,7 @@ abstract class SST_Abstract_Cart {
 		}
 
 		// Set new keys with compressed data.
+		$package['api_version']         = sst_get_api_version();
 		$package['customer_id']         = $package['user']['ID'];
 		$package['cart_items']          = $this->get_package_cart_items( $package );
 		$package['shipping_method']     = '';
@@ -701,13 +1105,13 @@ abstract class SST_Abstract_Cart {
 			$package['shipping_cost']   = $package['shipping']->cost;
 		}
 
-		if ( is_a( $package['origin'], 'TaxCloud\Address' ) ) {
+		if ( isset( $package['origin'] ) && SST_Addresses::is_address_object( $package['origin'] ) ) {
 			$package['origin_address'] = SST_Addresses::format(
 				$package['origin']
 			);
 		}
 
-		if ( is_a( $package['destination'], 'TaxCloud\Address' ) ) {
+		if ( isset( $package['destination'] ) && SST_Addresses::is_address_object( $package['destination'] ) ) {
 			$package['destination_address'] = SST_Addresses::format(
 				$package['destination']
 			);
@@ -715,15 +1119,22 @@ abstract class SST_Abstract_Cart {
 
 		$certificate = $package['certificate'];
 
-		if ( $certificate instanceof ExemptionCertificate ) {
+		if ( 'v3' !== sst_get_api_version() && $certificate instanceof \TaxCloud\ExemptionCertificate ) {
+			$detail       = $certificate->getDetail();
+			$detail_array = json_decode( wp_json_encode( $detail ), true );
+			unset( $detail_array['CreatedDate'] );
+			$package['certificate_id'] = md5( wp_json_encode( $detail_array ) );
+		} elseif ( 'v3' !== sst_get_api_version() && $certificate instanceof \TaxCloud\ExemptionCertificateBase ) {
+			$package['certificate_id'] = $certificate->getCertificateId();
+		} elseif ( is_object( $certificate ) && method_exists( $certificate, 'getDetail' ) && empty( $certificate->getCertificateID() ) ) {
 			// Single-purchase certificate without an ID. Use a stable hash of the certificate detail object as the ID.
 			$detail       = $certificate->getDetail();
 			$detail_array = json_decode( wp_json_encode( $detail ), true );
 			unset( $detail_array['CreatedDate'] );
 			$package['certificate_id'] = md5( wp_json_encode( $detail_array ) );
-		} else if ( $certificate instanceof ExemptionCertificateBase ) {
+		} elseif ( is_object( $certificate ) && method_exists( $certificate, 'getCertificateId' ) ) {
 			// Entity-based exemption certificate with ID
-			$package['certificate_id'] = $package['certificate']->getCertificateId();
+			$package['certificate_id'] = $certificate->getCertificateId();
 		}
 
 		// Remove keys not required to set tax amounts or capture/refund orders.
@@ -753,18 +1164,76 @@ abstract class SST_Abstract_Cart {
 	 * @since 7.0.0
 	 */
 	protected function get_package_cart_items( $package ) {
-		$map        = $package['map'];
 		$cart_items = array();
 
-		foreach ( $package['request']->getCartItems() as $key => $item ) {
-			$map_entry    = $package['map'][ $key ];
-			$cart_items[] = array_merge(
-				$map_entry,
-				array(
-					'qty'   => $item->getQty(),
-					'tic'   => $item->getTIC(),
-					'price' => $item->getPrice(),
-				)
+		if ( 'v3' !== sst_get_api_version() ) {
+			foreach ( $package['request']->getCartItems() as $key => $item ) {
+				$map_entry    = $package['map'][ $key ];
+				$cart_items[] = array_merge(
+					$map_entry,
+					array(
+						'qty'   => $item->getQty(),
+						'tic'   => $item->getTIC(),
+						'price' => $item->getPrice(),
+					)
+				);
+			}
+
+			return $cart_items;
+		}
+
+		$based_on   = SST_Settings::get( 'tax_based_on' );
+
+		foreach ( $package['contents'] as $item ) {
+			$line_total = $item['line_total'];
+			$qty        = $item['quantity'];
+
+			if ( 'line-subtotal' === $based_on ) {
+				$price    = $line_total;
+				$quantity = 1;
+			} else {
+				$price    = $qty > 0 ? round( $line_total / $qty, wc_get_price_decimals() ) : 0.0;
+				$quantity = $qty;
+			}
+
+			$price   = apply_filters( 'wootax_product_price', $price, $item['data'], $item );
+			$item_id = (string) ( $item['variation_id'] ? $item['variation_id'] : $item['product_id'] );
+
+			$cart_items[] = array(
+				'index'   => count( $cart_items ),
+				'type'    => 'line_item',
+				'id'      => $item['data']->get_id(),
+				'cart_id' => isset( $item['shipping_item_key'] ) ? $item['shipping_item_key'] : $item['key'],
+				'itemId'  => $item_id,
+				'qty'     => $quantity,
+				'tic'     => (int) SST_Product::get_tic( $item['product_id'], $item['variation_id'] ),
+				'price'   => (float) $price,
+			);
+		}
+
+		foreach ( $package['fees'] as $cart_id => $fee ) {
+			$cart_items[] = array(
+				'index'   => count( $cart_items ),
+				'type'    => 'fee',
+				'id'      => $fee->id,
+				'cart_id' => $cart_id,
+				'itemId'  => (string) $fee->id,
+				'qty'     => 1,
+				'tic'     => (int) apply_filters( 'wootax_fee_tic', SST_DEFAULT_FEE_TIC, $fee ),
+				'price'   => (float) apply_filters( 'wootax_fee_price', $fee->amount, $fee ),
+			);
+		}
+
+		if ( ! empty( $package['shipping'] ) ) {
+			$cart_items[] = array(
+				'index'   => count( $cart_items ),
+				'type'    => 'shipping',
+				'id'      => SST_SHIPPING_ITEM,
+				'cart_id' => $package['shipping']->id,
+				'itemId'  => SST_SHIPPING_ITEM,
+				'qty'     => 1,
+				'tic'     => (int) sst_get_shipping_tic( $package['shipping']->method_id ),
+				'price'   => (float) apply_filters( 'wootax_shipping_price', $package['shipping']->cost, $package['shipping'] ),
 			);
 		}
 
@@ -847,9 +1316,9 @@ abstract class SST_Abstract_Cart {
 	 *      ),
 	 *      'request'       => null,
 	 *      'response'      => null,
-	 *      'origin'        => TaxCloud\Address,
-	 *      'destination'   => TaxCloud\Address,
-	 *      'certificate'   => TaxCloud\ExemptCertificate
+	 *      'origin'        => object,
+	 *      'destination'   => object,
+	 *      'certificate'   => object|null
 	 *  )
 	 *
 	 * @return array
@@ -921,7 +1390,7 @@ abstract class SST_Abstract_Cart {
 	/**
 	 * Get the exemption certificate for the customer.
 	 *
-	 * @return TaxCloud\ExemptionCertificateBase
+	 * @return object|null
 	 * @since 7.0.0
 	 */
 	abstract public function get_certificate();
@@ -949,7 +1418,17 @@ abstract class SST_Abstract_Cart {
 			return 0;
 		}
 
-		if ( ! is_null( $this->get_certificate() ) ) {
+		$user_id = $this instanceof SST_Order ? $this->get_customer_id() : get_current_user_id();
+		$user    = $user_id ? get_user_by( 'id', $user_id ) : false;
+		if ( $user && array_intersect( (array) $user->roles, (array) SST_Settings::get( 'excise_exempt_roles', array() ) ) ) {
+			return 0;
+		}
+
+		$certificate = $this->get_certificate();
+		if ( $certificate instanceof \TaxCloud_V3\Model\Exemption ) {
+			$certificate = new \TaxCloud\ExemptionCertificateBase( $certificate->getCertificateID() );
+		}
+		if ( SST_Certificates::certificate_covers_state( $certificate, $state, $user_id ) ) {
 			return 0;
 		}
 

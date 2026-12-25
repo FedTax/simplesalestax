@@ -61,6 +61,7 @@ function sst_prettify( $ugly ) {
 		'StateOrLocalGovernmentName'              => 'State or Local Government',
 		'TribalGovernmentName'                    => 'Tribal Government',
 		'ForeignDiplomat'                         => 'Foreign Diplomat',
+		'StateIssued'                             => 'State Issued',
 		'CharitableOrganization'                  => 'Charitable Organization',
 		'ReligiousOrEducationalOrganization'      => 'Religious or Educational Organization',
 		'AgriculturalProduction'                  => 'Agricultural Production',
@@ -154,6 +155,57 @@ function sst_create_package( $package = array() ) {
 }
 
 /**
+ * Create a checkout package for items that do not need shipping.
+ *
+ * @param array $items Cart items keyed by cart item ID.
+ * @return array
+ */
+function sst_create_virtual_cart_package( $items ) {
+	$billing_address = array(
+		'country'   => WC()->customer->get_billing_country(),
+		'address'   => WC()->customer->get_billing_address(),
+		'address_2' => WC()->customer->get_billing_address_2(),
+		'city'      => WC()->customer->get_billing_city(),
+		'state'     => WC()->customer->get_billing_state(),
+		'postcode'  => WC()->customer->get_billing_postcode(),
+	);
+
+	$shipping_address = array(
+		'country'   => WC()->customer->get_shipping_country(),
+		'address'   => WC()->customer->get_shipping_address(),
+		'address_2' => WC()->customer->get_shipping_address_2(),
+		'city'      => WC()->customer->get_shipping_city(),
+		'state'     => WC()->customer->get_shipping_state(),
+		'postcode'  => WC()->customer->get_shipping_postcode(),
+	);
+
+	return sst_create_package(
+		array(
+			'contents'    => $items,
+			'destination' => sst_get_virtual_package_destination( $billing_address, $shipping_address ),
+			'user'        => array(
+				'ID' => get_current_user_id(),
+			),
+		)
+	);
+}
+
+/**
+ * Choose a destination for a package containing only items that do not ship.
+ *
+ * @param array $billing_address  Customer billing address.
+ * @param array $shipping_address Customer shipping address.
+ * @return array
+ */
+function sst_get_virtual_package_destination( $billing_address, $shipping_address ) {
+	if ( 'yes' === SST_Settings::get( 'disable_virtual_split' ) && ! empty( $shipping_address['country'] ) && ! empty( $shipping_address['state'] ) ) {
+		return $shipping_address;
+	}
+
+	return $billing_address;
+}
+
+/**
  * Strip all slashes from a given value.
  *
  * @param string $value Value to strip slashes from.
@@ -176,7 +228,12 @@ function sst_unslash( $value ) {
  * @since 5.0
  */
 function TaxCloud() {
-	return new SST_TaxCloud_Client();
+	static $client;
+	if ( null === $client ) {
+		require_once __DIR__ . '/class-sst-taxcloud-client.php';
+		$client = new SST_TaxCloud_Client();
+	}
+	return $client;
 }
 
 /**
@@ -187,6 +244,18 @@ function TaxCloud() {
  * @since 5.9
  */
 function sst_get_tics() {
+	if ( sst_get_api_version() === 'v3' ) {
+		$cached = get_transient( 'sst_tic_descriptions_v3' );
+		if ( false === $cached ) {
+			$cached = array();
+		}
+		$tics   = array();
+		foreach ( $cached as $id => $description ) {
+			$tics[ (int) $id ] = new SST_TIC( $id, $description );
+		}
+		return $tics;
+	}
+
 	$tics = get_transient( 'sst_tics' );
 
 	if ( false === $tics ) {
@@ -240,6 +309,14 @@ function sst_output_tic_select_field( $args = array() ) {
 	$script_data = array(
 		'tic_list'               => sst_get_tics(),
 		'tic_select_init_events' => sst_get_tic_select_init_events(),
+		'api_version'            => sst_get_api_version(),
+		'ajaxurl'                => admin_url( 'admin-ajax.php' ),
+		'search_tics_nonce'      => wp_create_nonce( 'sst_tic_search_nonce' ),
+		'strings'                => array(
+			'search_title' => __( 'Search Taxability Information Codes (TIC)', 'simple-sales-tax' ),
+			'search_desc'  => __( 'Find the correct taxability codes for your products using natural language product descriptions, category names, or search terms. The search matches descriptions to help you easily classify your products.', 'simple-sales-tax' ),
+			'search_tips'  => __( '<strong>Search Tips:</strong> Include specific context for the best results. For example, <em>"Women\'s Running Shoes"</em> works better than <em>"shoes"</em>, and <em>"Ceramic & Pottery Kilns"</em> works better than <em>"kilns"</em>.', 'simple-sales-tax' ),
+		),
 	);
 	wp_localize_script( 'sst-tic-select', 'ticSelectLocalizeScript', $script_data );
 	wp_enqueue_script( 'sst-tic-select' );
@@ -308,11 +385,19 @@ function sst_order_calculate_taxes( $order ) {
 		return new WP_Error( 'invalid_order', 'Invalid order.' );
 	}
 
-	$_order = new SST_Order( $order );
+	$renewal = function_exists( 'wcs_order_contains_renewal' ) && wcs_order_contains_renewal( $order );
+	$_order  = new SST_Order( $order, $renewal );
 
 	try {
-		$_order->calculate_taxes();
-		$_order->calculate_totals( false );
+		if ( $renewal && 'pending' === $_order->get_taxcloud_status() && ! $order->get_refunds() ) {
+			if ( $order->is_paid() || $order->get_date_paid() ) {
+				return new WP_Error( 'renewal_already_paid', __( 'This renewal has already been paid. Reconcile the recorded tax with TaxCloud.', 'simple-sales-tax' ) );
+			}
+			$_order->calculate_renewal_totals();
+		} else {
+			$_order->calculate_taxes();
+			$_order->calculate_totals( false );
+		}
 	} catch ( Exception $ex ) {
 		return new WP_Error( 'calculate_error', $ex->getMessage() );
 	}
@@ -341,6 +426,7 @@ function sst_format_order_items( $items ) {
 				'variation_id'  => $item['variation_id'],
 				'quantity'      => $item['qty'],
 				'line_total'    => $item['line_total'],
+				'line_tax'      => isset( $item['line_tax'] ) ? $item['line_tax'] : 0,
 				'line_subtotal' => $item['line_subtotal'],
 				'data'          => $product,
 			);
@@ -348,6 +434,23 @@ function sst_format_order_items( $items ) {
 	}
 
 	return $new_items;
+}
+
+/**
+ * Get the saved billing address for an order.
+ *
+ * @param WC_Order $order Order object.
+ * @return array
+ */
+function sst_get_order_billing_address( $order ) {
+	return array(
+		'country'   => $order->get_billing_country(),
+		'address'   => $order->get_billing_address_1(),
+		'address_2' => $order->get_billing_address_2(),
+		'city'      => $order->get_billing_city(),
+		'state'     => $order->get_billing_state(),
+		'postcode'  => $order->get_billing_postcode(),
+	);
 }
 
 /**
@@ -382,49 +485,68 @@ function sst_get_order_shipping_address( $order ) {
  * @param SST_Order $order The order being edited.
  */
 function sst_render_tax_meta_box( $order ) {
-	$status      = $order->get_taxcloud_status( 'view' );
-	$certificate = $order->get_single_purchase_certificate();
+	$status     = $order->get_taxcloud_status( 'view' );
+	$user_id    = (int) $order->get_user_id();
+	$can_manage = $user_id
+		? SST_Certificates::current_user_can_manage_certificates( $user_id )
+		: ( current_user_can( 'manage_options' ) || current_user_can( 'manage_woocommerce' ) );
+	$certificate = $can_manage ? $order->get_single_purchase_certificate() : null;
 
 	if ( $certificate instanceof ExemptionCertificate ) {
 		$certificate = SST_Certificates::format_certificate( $certificate );
 	}
 
-	wp_enqueue_script( 'sst-meta-box' );
-	wp_localize_script(
-		'sst-meta-box',
-		'SSTMetaBox',
-		array(
-			'edit_user_url'               => add_query_arg(
-				'user_id',
-				'{user_id}',
-				admin_url('user-edit.php#exemption_certificates')
-			),
-			'order_status'                => $order->get_taxcloud_status(),
-			'selected_certificate'        => $order->get_certificate_id(),
-			'single_purchase_certificate' => $certificate,
-			'single_purchase_cert_id'     => SST_SINGLE_PURCHASE_CERT_ID,
-			'get_certificates_nonce'      => wp_create_nonce( 'sst_get_certificates' ),
-			'i18n'                        => array(
-				'none'                        => __( 'None', 'simple-sales-tax' ),
-				'single_purchase_certificate' => __( 'Single Purchase Certificate', 'simple-sales-tax' ),
-				'certificate_added'           => __(
-					"Certificate added successfully! Don't forget to recalculate taxes.",
-					'simple-sales-tax'
+	if ( $can_manage ) {
+		wp_enqueue_script( 'sst-meta-box' );
+		wp_localize_script(
+			'sst-meta-box',
+			'SSTMetaBox',
+			array(
+				'edit_user_url'               => add_query_arg(
+					'user_id',
+					'{user_id}',
+					admin_url('user-edit.php#exemption_certificates')
 				),
-				'add_certificate_failed'      => __(
-					'Failed to add certificate',
-					'simple-sales-tax'
+				'order_status'                => $order->get_taxcloud_status(),
+				'selected_certificate'        => $order->get_certificate_id(),
+				'single_purchase_certificate' => $certificate,
+				'single_purchase_cert_id'     => SST_SINGLE_PURCHASE_CERT_ID,
+				'get_certificates_nonce'      => wp_create_nonce( 'sst_get_certificates' ),
+				'i18n'                        => array(
+					'none'                        => __( 'None', 'simple-sales-tax' ),
+					'single_purchase_certificate' => __( 'Single Purchase Certificate', 'simple-sales-tax' ),
+					'certificate_added'           => __(
+						"Certificate added successfully! Don't forget to recalculate taxes.",
+						'simple-sales-tax'
+					),
+					'add_certificate_failed'      => __(
+						'Failed to add certificate',
+						'simple-sales-tax'
+					),
 				),
-			),
-		)
-	);
+			)
+		);
+	}
 
+	$capture_candidate = sst_integration_mode() === 'data_mover'
+		&& $order->get_id()
+		&& current_user_can( 'manage_woocommerce' )
+		&& current_user_can( 'edit_shop_order', $order->get_id() )
+		&& $order->is_data_import_capture_candidate();
 	sst_load_template(
 		'includes/views/html-meta-box.php',
-		array( 'status' => $status, 'order_id' => $order->get_id() )
+		array(
+			'status'                  => $status,
+			'order_id'                => $order->get_id(),
+			'can_manage_certificates' => $can_manage,
+			'capture_candidate'       => $capture_candidate,
+			'capture_enabled'         => $capture_candidate && $order->can_capture_data_import_order(),
+		)
 	);
-	sst_load_template( 'includes/views/html-add-certificate-modal.php' );
-	sst_load_template( 'includes/views/html-view-certificate.php' );
+	if ( $can_manage ) {
+		sst_load_template( 'includes/views/html-add-certificate-modal.php' );
+		sst_load_template( 'includes/views/html-view-certificate.php' );
+	}
 }
 
 add_action( 'sst_output_tax_meta_box', 'sst_render_tax_meta_box' );
@@ -458,6 +580,10 @@ function sst_render_certificate_table( $user_id = 0, $options = array() ) {
 		$user_id = get_current_user_id();
 	}
 
+	if ( ! SST_Certificates::current_user_can_manage_certificates( $user_id ) ) {
+		return;
+	}
+
 	$customer        = new WC_Customer( $user_id );
 	$billing_address = array(
 		'first_name' => $customer->get_billing_first_name(),
@@ -470,20 +596,31 @@ function sst_render_certificate_table( $user_id = 0, $options = array() ) {
 		'postcode'   => $customer->get_billing_postcode(),
 	);
 
+	$is_cached    = SST_Certificates::has_cached_certificates( $user_id );
+	$certificates = $is_cached ? SST_Certificates::get_certificates_formatted( $user_id, false ) : array();
+
 	$script_data = array(
-		'delete_certificate_nonce' => wp_create_nonce( 'sst_delete_certificate' ),
-		'ajaxurl'                  => admin_url( 'admin-ajax.php' ),
-		'strings'                  => array(
-			'delete_failed'      => __( 'Failed to delete certificate', 'simple-sales-tax' ),
-			'add_failed'         => __( 'Failed to add certificate', 'simple-sales-tax' ),
-			'delete_certificate' => __(
+		'delete_certificate_nonce'   => wp_create_nonce( 'sst_delete_certificate' ),
+		'refresh_certificates_nonce' => wp_create_nonce( 'sst_refresh_certificates' ),
+		'get_certificates_nonce'     => wp_create_nonce( 'sst_get_certificates' ),
+		'ajaxurl'                    => admin_url( 'admin-ajax.php' ),
+		'strings'                    => array(
+			'delete_failed'        => __( 'Failed to delete certificate', 'simple-sales-tax' ),
+			'add_failed'           => __( 'Failed to add certificate', 'simple-sales-tax' ),
+			'refresh_failed'       => __( 'Failed to refresh certificates', 'simple-sales-tax' ),
+			'fetch_failed'         => __( 'Failed to load exemption certificates', 'simple-sales-tax' ),
+			'loading'              => __( 'Loading exemption certificates...', 'simple-sales-tax' ),
+			/* translators: 1: number of visible certificates, 2: total number of certificates. */
+			'showing_certificates' => __( 'Showing %1$d of %2$d certificates', 'simple-sales-tax' ),
+			'delete_certificate'   => __(
 				'Are you sure you want to delete this certificate? This action is irreversible.',
 				'simple-sales-tax'
 			),
 		),
-		'user_id'                  => $user_id,
-		'certificates'             => SST_Certificates::get_certificates_formatted( $user_id ),
-		'billing_address'          => $billing_address,
+		'user_id'                    => $user_id,
+		'certificates'               => $certificates,
+		'fetch_on_load'              => ! $is_cached,
+		'billing_address'            => $billing_address,
 	);
 
 	wp_enqueue_style( 'sst-certificate-modal-css' );
@@ -543,12 +680,18 @@ function sst_is_user_tax_exempt() {
  * @return bool Whether the tax exemption UI should be displayed
  */
 function sst_should_show_tax_exemption_form() {
+	$configured = (
+		'yes' !== SST_Settings::get( 'disable_integration', 'no' )
+		&& ! empty( SST_Settings::get( 'tc_id' ) )
+		&& ! empty( SST_Settings::get( 'tc_key' ) )
+	);
 	$restricted = 'yes' === SST_Settings::get( 'restrict_exempt' );
 	$enabled    = 'true' === SST_Settings::get( 'show_exempt' );
+	$realtime   = 'data_mover' !== sst_integration_mode();
 
 	return apply_filters(
 		'sst_show_tax_exemption_form',
-		$enabled && ( ! $restricted || sst_is_user_tax_exempt() )
+		$configured && $enabled && $realtime && ( ! $restricted || sst_is_user_tax_exempt() )
 	);
 }
 
@@ -589,7 +732,10 @@ function sst_integration_mode() {
  * @return string API version
  */
 function sst_get_api_version() {
-	return 'v3';
+	$api_version = SST_Settings::get( 'api_version', 'v1' );
+
+	// Only an explicit V3 selection may opt a site out of the legacy V1 flow.
+	return 'v3' === $api_version ? 'v3' : 'v1';
 }
 
 /**

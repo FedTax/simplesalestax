@@ -20,7 +20,7 @@ final class SimpleSalesTax {
 	 *
 	 * @var string
 	 */
-	    public $version = '8.4.10';
+	    public $version = '8.4.25';
 
 	/**
 	 * The singleton plugin instance.
@@ -96,6 +96,14 @@ final class SimpleSalesTax {
 		update_option( 'woocommerce_tax_display_shop', 'excl' );
 		update_option( 'woocommerce_tax_display_cart', 'excl' );
 		update_option( 'woocommerce_tax_total_display', 'itemized' );
+
+		if ( false === get_option( 'wootax_install_date' ) ) {
+			if ( get_option( 'wootax_version' ) || get_option( 'woocommerce_wootax_settings' ) ) {
+				update_option( 'wootax_install_date', time() - ( 7 * DAY_IN_SECONDS ) );
+			} else {
+				update_option( 'wootax_install_date', time() );
+			}
+		}
 	}
 
 	/**
@@ -124,7 +132,6 @@ final class SimpleSalesTax {
 		 */
 		require_once __DIR__ . '/sst-functions.php';
 		require_once __DIR__ . '/sst-compatibility-functions.php';
-		require_once __DIR__ . '/class-sst-taxcloud-client.php';
 		require_once __DIR__ . '/class-sst-install.php';
 		require_once __DIR__ . '/class-sst-settings.php';
 		require_once __DIR__ . '/class-sst-logger.php';
@@ -185,6 +192,11 @@ final class SimpleSalesTax {
 	private function load_integrations() {
 		$integrations_dir = __DIR__ . '/integrations';
 
+		// FooSales uses WooCommerce rates to collect tax before submitting orders.
+		if ( is_plugin_active( 'foosales/foosales.php' ) ) {
+			require_once $integrations_dir . '/class-sst-foosales.php';
+		}
+
 		// WooCommerce Subscriptions by Prospress.
 		if ( sst_subs_active() ) {
 			require_once $integrations_dir . '/class-sst-subscriptions.php';
@@ -193,6 +205,15 @@ final class SimpleSalesTax {
 		// WooCommerce Composite Products.
 		if ( is_plugin_active( 'woocommerce-composite-products/woocommerce-composite-products.php' ) ) {
 			require_once $integrations_dir . '/class-sst-composite-products.php';
+		}
+
+		// Product Bundles order data can outlive the extension.
+		require_once $integrations_dir . '/class-sst-product-bundles.php';
+		new SST_Product_Bundles( function_exists( 'wc_pb_get_bundled_cart_items' ) );
+
+		if ( defined( 'YITH_WCPB' ) ) {
+			require_once $integrations_dir . '/class-sst-yith-product-bundles.php';
+			new SST_YITH_Product_Bundles();
 		}
 
 		// Deposits for WooCommerce.

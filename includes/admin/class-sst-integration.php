@@ -34,6 +34,7 @@ class SST_Integration extends WC_Integration {
 		$this->init_form_fields();
 
 		// Register action hooks.
+		add_filter( 'woocommerce_settings_api_sanitized_fields_' . $this->id, array( $this, 'preserve_data_import_disabled_settings' ) );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'process_admin_options' ) );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'refresh_origin_address_list' ), 15 );
 		add_action( 'woocommerce_update_options_integration_' . $this->id, array( $this, 'update_data_mover_settings' ), 20 );
@@ -60,6 +61,59 @@ class SST_Integration extends WC_Integration {
 
 		$this->display_errors();
 		parent::admin_options();
+	}
+
+	/**
+	 * Preserve settings while their fields are disabled in Data Import mode or when exemptions are disabled.
+	 *
+	 * @param array $settings Sanitized settings.
+	 *
+	 * @return array
+	 */
+	public function preserve_data_import_disabled_settings( $settings ) {
+		$current_settings = get_option( 'woocommerce_wootax_settings', array() );
+
+		// Preserve exemption sub-settings if exemptions are disabled
+		$show_exempt = $settings['show_exempt'] ?? ( $current_settings['show_exempt'] ?? 'false' );
+		if ( 'false' === $show_exempt ) {
+			$exemption_sub_keys = array(
+				'company_name',
+				'exempt_roles',
+				'restrict_exempt',
+			);
+
+			foreach ( $exemption_sub_keys as $key ) {
+				if ( array_key_exists( $key, $current_settings ) ) {
+					$settings[ $key ] = $current_settings[ $key ];
+				}
+			}
+		}
+
+		if ( empty( $settings['data_mover'] ) ) {
+			return $settings;
+		}
+
+		$disabled_keys = array(
+			'show_exempt',
+			'company_name',
+			'exempt_roles',
+			'restrict_exempt',
+			'force_tax_lookup',
+			'enable_taxcloud_rate_limit',
+			'taxcloud_rate_limit_requests',
+			'taxcloud_rate_limit_scope',
+			'taxcloud_rate_limit_window',
+			'taxcloud_rate_limit_skip_admin',
+			'show_rate_limit_notice',
+		);
+
+		foreach ( $disabled_keys as $key ) {
+			if ( array_key_exists( $key, $current_settings ) ) {
+				$settings[ $key ] = $current_settings[ $key ];
+			}
+		}
+
+		return $settings;
 	}
 
 	/**
@@ -195,6 +249,7 @@ class SST_Integration extends WC_Integration {
 								$locations_url = 'https://app.taxcloud.com/go/locations';
 								echo wp_kses_post(
 									sprintf(
+										/* translators: %s: TaxCloud Locations page URL. */
 										__(
 											'Oops! It appears there are no addresses in your TaxCloud account. Please add at least one address on the <a href="%s" target="_blank" class="tc-locations-link">Locations</a> page in TaxCloud and then save your settings to refresh the address list.',
 											'simple-sales-tax'
@@ -246,7 +301,7 @@ class SST_Integration extends WC_Integration {
 	 * @since 7.0
 	 */
 	public function maybe_download_debug_report() {
-		if ( ! isset( $_GET['download_debug_report'] ) || ! isset( $_GET['nonce'] ) || ! wp_verify_nonce( $_GET['nonce'], 'sst_debug_report' ) || ! current_user_can( 'manage_options' ) ) {
+		if ( ! isset( $_GET['download_debug_report'], $_GET['nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['nonce'] ) ), 'sst_debug_report' ) || ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
 
@@ -456,7 +511,7 @@ class SST_Integration extends WC_Integration {
 								value="<?php echo esc_attr( $integration_mode ); ?>"
 								readonly="readonly"
 								disabled="disabled">
-								<button type="button" class="components-button is-secondary sst-update-data-mover" data-nonce="<?php echo wp_create_nonce( 'sst-update-data-mover-nonce' ); ?>">
+								<button type="button" class="components-button is-secondary sst-update-data-mover" data-nonce="<?php echo esc_attr( wp_create_nonce( 'sst-update-data-mover-nonce' ) ); ?>">
 									<span class="dashicons dashicons-update"></span>
 									<?php echo wp_kses_post( __( 'Refresh', 'simple-sales-tax' ) ); ?>
 								</button>
@@ -464,10 +519,13 @@ class SST_Integration extends WC_Integration {
 						<div class="description">
 							<p>
 								<?php
-								$connection_id   = SST_Settings::get( 'tc_connection_id' );
+								$integration_id   = SST_Settings::get( 'tc_integration_id' );
+								if ( empty( $integration_id ) ) {
+									$integration_id = SST_Settings::get( 'tc_connection_id' );
+								}
 								$integration_url = 'https://app.taxcloud.com/go/integrations';
-								if ( ! empty( $connection_id ) ) {
-									$integration_url .= '/' . $connection_id . '#settings';
+								if ( ! empty( $integration_id ) ) {
+									$integration_url .= '/' . $integration_id . '#settings';
 								}
 								?>
 								<a href="<?php echo esc_url( $integration_url ); ?>" target="_blank" class="tc-connection-link">

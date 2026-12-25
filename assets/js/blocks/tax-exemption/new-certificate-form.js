@@ -2,9 +2,15 @@
  * External dependencies
  */
 import { __ } from '@wordpress/i18n';
-import { useSelect } from '@wordpress/data';
-import { VALIDATION_STORE_KEY } from '@woocommerce/block-data';
-import { CheckboxControl } from '@woocommerce/blocks-checkout';
+import { useDispatch, useSelect } from '@wordpress/data';
+import {
+	CHECKOUT_STORE_KEY,
+	VALIDATION_STORE_KEY,
+} from '@woocommerce/block-data';
+import {
+	CheckboxControl,
+	extensionCartUpdate,
+} from '@woocommerce/blocks-checkout';
 import {
 	RadioControl,
 	ValidatedTextInput,
@@ -12,12 +18,18 @@ import {
 import { Select } from '@woocommerce/base-components/select/index';
 import { StateInput } from '@woocommerce/base-components/state-input/index';
 import { ALLOWED_STATES } from '@woocommerce/block-settings';
+import { getSetting } from '@woocommerce/settings';
 
 /**
  * Internal dependencies
  */
 import { BUSINESS_TYPE_OPTIONS, EXEMPTION_REASON_OPTIONS } from './constants';
 import { useExtensionState } from './use-extension-state';
+
+const { requireExemptionReasonDescription = false } = getSetting(
+	'simple-sales-tax_data',
+	{}
+);
 
 const DEFAULT_CERTIFICATE = {
 	SinglePurchase: false,
@@ -36,12 +48,21 @@ export const NewCertificateForm = () => {
 		'certificate',
 		DEFAULT_CERTIFICATE
 	);
+	const { __internalIncrementCalculating, __internalDecrementCalculating } =
+		useDispatch( CHECKOUT_STORE_KEY );
 
 	const updateCertificate = ( key, value ) => {
 		setCertificate( {
 			...certificate,
 			[ key ]: value,
 		} );
+		if ( key === 'ExemptState' ) {
+			__internalIncrementCalculating();
+			extensionCartUpdate( {
+				namespace: 'simple-sales-tax',
+				data: { action: 'set_new_certificate_state', state: value },
+			} ).finally( __internalDecrementCalculating );
+		}
 	};
 
 	const { businessTypeOtherError, exemptionReasonOtherError } = useSelect(
@@ -192,11 +213,20 @@ export const NewCertificateForm = () => {
 				value={ certificate.PurchaserExemptionReason }
 				required
 			/>
-			{ certificate.PurchaserExemptionReason === 'Other' && (
+			{ ( certificate.PurchaserExemptionReason === 'Other' ||
+				( requireExemptionReasonDescription &&
+					certificate.PurchaserExemptionReason ) ) && (
 				<ValidatedTextInput
 					id="purchaser_exemption_reason_value"
 					errorId="purchaser_exemption_reason_value_error"
-					label={ __( 'Please explain', 'simple-sales-tax' ) }
+					label={
+						certificate.PurchaserExemptionReason === 'Other'
+							? __( 'Please explain', 'simple-sales-tax' )
+							: __(
+									'Exemption reason description',
+									'simple-sales-tax'
+							  )
+					}
 					required
 					type="text"
 					value={ certificate.PurchaserExemptionReasonOtherValue }
@@ -208,7 +238,7 @@ export const NewCertificateForm = () => {
 					}
 					showError={ showError( exemptionReasonOtherError ) }
 					errorMessage={ __(
-						'Please explain why you are tax exempt',
+						'Please enter the exemption reason description.',
 						'simple-sales-tax'
 					) }
 				/>

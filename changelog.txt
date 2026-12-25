@@ -4,8 +4,148 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). This p
 
 - [Unreleased] =
 
+Changed:
+- [DEV-8214] Improved resilience to transient network errors during checkout with shorter connection timeouts, one retry for safe lookups and diagnostic timing logs.
+
+- [8.4.25] - 2026-12-15 =
+
 Added:
-- [DEV-8214] - Improved resilience to transient network errors during checkout by adding TaxCloud request connect timeouts, safe request retries, and cURL timing telemetry.
+- [INT-1701] Add excise-only exemption role for Colorado firearm and ammunition excise tax (#498)
+
+Fixed:
+- [DEV-10804] Fix WooCommerce renewal tax mismatches and block capture after refunds (#497)
+
+
+- [8.4.24] - 2026-12-03 =
+
+Fixed:
+- [DEV-10762] Attach the customer's saved destination-state exemption certificate when capturing zero-tax Data Import orders, including storefront checkout orders (#495)
+- [DEV-10762] Preserve authorized certificate selections on Data Import orders and explain how to resolve TaxCloud capture mismatches (#495)
+- [DEV-10680] Fix WooCommerce QIT Security, Validation, and WordPress.org Plugin Check failures (#492)
+- [DEV-10692] Prevent duplicate tax on WooCommerce subscription renewals (#493)
+- [DEV-10722] Preserve WooCommerce checkout and capture taxes in Data Import mode (#491)
+
+Changed:
+- [DEV-10762] In-flight Data Import uploads saved before this exemption fix may require TaxCloud support review if their order has a saved certificate and the original upload already reached TaxCloud. The capture recovery check preserves the existing remote order and prevents duplicate uploads (#495)
+
+
+
+- [8.4.23] - 2026-11-20 =
+
+Added:
+- [DEV-6610] Add manual capture for Data Import orders (#489)
+- [DEV-9565] Support WooCommerce Product Bundles in TaxCloud (#488)
+
+Fixed:
+- [DEV-10619] Apply customer exemptions when recalculating new WooCommerce admin orders (#486)
+- [DEV-10624] Fix marketplace tax package handling for mixed seller carts (#485)
+- [DEV-10605] Stop silently taxing unverified shipping addresses (#479)
+- [DEV-10623] Rate limit error handling (#484)
+- [DEV-10622] Restrict cross-customer exemption certificate access (#482)
+- [DEV-10621] Harden exemption certificate IDs and order metadata handling (#481)
+- [DEV-10620] Prevent unvalidated checkout exemptions from bypassing tax (#480)
+
+
+- [8.4.22] - 2026-11-04 =
+
+Fixed:
+- Fix checkout failure when TaxCloud is enabled but unconfigured (WooCommerce QIT) (#477)
+
+
+- [8.4.21] - 2026-11-03 =
+
+Added:
+- Feat: v3 API integration (#458)
+- Feat: add Colorado tax scenarios and update context handling for coTax action (#474)
+
+Fixed:
+- [DEV-10555] Fix FooSales POS tax collection without duplicating online checkout tax (#473)
+- [DEV-10586]: Preserve customer exemptions when recalculating admin orders (#475)
+
+
+- [8.4.20] - 2026-10-09 =
+
+Fixed:
+- Fix TaxCloud refund sync by preserving captured order data (#469)
+
+
+- [8.4.19] - 2026-10-06 =
+
+Fixed:
+- local pickup fix (#468)
+
+
+- [8.4.18] - 2026-10-01 =
+
+Fixed:
+- NC-only certificate (#466)
+
+
+- [8.4.17] - 2026-09-24 =
+
+Added:
+- [DEV-9846] - Add dismissible WordPress.org review rating notice banner (#462)
+
+Fixed:
+- [DEV-9947] - Fix duplicate tax calculation for assembled composite product components (#464)
+
+
+- [8.4.16] - 2026-08-27 =
+
+Added:
+- [DEV-9165] - Improve exemption certificate fetching and selection UX (#460)
+
+Fixed:
+- Fix: Prevent page form submission during TIC selection (#459)
+- [DEV-8729] - Fix: Capture and filter Stripe Express Checkout totals to ensure tax-inclusive accuracy during AJAX requests (#457)
+- [DEV-9333] - Fix rate limit trigger (#456)
+- [DEV-9333] - Fix: Optimize API calls by fixing guest package caching and address verification (#455)
+
+
+- [8.4.15] - 2026-08-20 =
+
+Fixed:
+- [DEV-9165] - Fix: Woo users can no longer add exemption certificates (#452)
+
+
+- [8.4.14] - 2026-08-15 =
+
+Added:
+- Add centralized defaults storage and retrieval method to SST settings class (#451)
+
+
+- [8.4.13] - 2026-07-31 =
+
+Added:
+- [DEV-9165] - Exemption certificate multiple user identifiers support
+- [DEV-9123] - Exempt admin calculations from rate limiting and surface customer notices
+- [DEV-9251] - Add "Do Not Split Virtual Products" setting
+
+Fixed:
+- Fixed #424: TypeError: key(): Argument #1 ($array) must be of type array, null given in do_package_lookup crashes WooCommerce Subscription renewals on PHP 8.2
+
+
+- [8.4.12] - 2026-07-14 =
+
+Added:
+- [DEV-9028] - Exemption cache clear button
+- Add support for capturing orders on both processing and completed statuses
+
+Changed:
+- [DEV-9028] - PHP 8 Support
+- [DEV-8699] - Lookup validation, Capture status, conditional fields display
+
+Fixed:
+- [DEV-8511] - Hide checkout exemption form/options on Data Import mode
+
+
+- [8.4.11] - 2026-06-24 =
+
+Fixed:
+- [DEV-8740] - WooCommerce Exemption Certificate Error
+
+Changed:
+- WC tested up to: 10.8.1
 
 
 - [8.4.10] - 2026-05-29 =

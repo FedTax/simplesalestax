@@ -4,6 +4,17 @@ ARG PHP_VERSION=8.0
 
 FROM php:${PHP_VERSION}-apache
 
+# Use archive.debian.org for EOL Debian releases (e.g. Bullseye on PHP 7.4, Buster on PHP 7.3)
+RUN set -eux; \
+    if [ -f /etc/os-release ]; then \
+        . /etc/os-release; \
+        if [ "${VERSION_CODENAME:-}" = "bullseye" ] || [ "${VERSION_CODENAME:-}" = "buster" ]; then \
+            echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until; \
+            echo "deb http://archive.debian.org/debian ${VERSION_CODENAME} main" > /etc/apt/sources.list; \
+            echo "deb http://archive.debian.org/debian ${VERSION_CODENAME}-updates main" >> /etc/apt/sources.list; \
+        fi; \
+    fi
+
 # persistent dependencies
 RUN set -eux; \
     apt-get update; \
@@ -119,8 +130,8 @@ RUN set -eux; \
     find /etc/apache2 -type f -name '*.conf' -exec sed -ri 's/([[:space:]]*LogFormat[[:space:]]+"[^"]*)%h([^"]*")/\1%a\2/g' '{}' +
 
 RUN set -eux; \
-    version='6.8'; \
-    sha1='c4d8b210decd86dc1bf5deecb3a4a2e1b70024f6'; \
+    version='7.1.5'; \
+    sha1='f79cd80a8f8152edd88ef9be859ae765f2ec6c36'; \
     \
     curl -o wordpress.tar.gz -fL "https://wordpress.org/wordpress-$version.tar.gz"; \
     echo "$sha1 *wordpress.tar.gz" | sha1sum -c -; \

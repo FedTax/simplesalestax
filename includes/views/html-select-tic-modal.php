@@ -25,7 +25,7 @@ $input_classes[] = 'sst-tic-search';
 
 ?>
 <script type="text/html" id="tmpl-sst-tic-row">
-	<tr class="tic-row" data-id="{{ data.id }}">
+	<tr class="tic-row" data-id="{{ data.id }}" data-description="{{ data.description }}">
 		<td>
 			<h4>{{ data.id }}</h4>
 			<p>{{ data.description }}</p>
@@ -52,7 +52,7 @@ $input_classes[] = 'sst-tic-search';
 					</button>
 				</header>
 				<article>
-					<form action="" method="post">
+					<form action="" method="post" onsubmit="return false;">
 						<input name="search" class="<?php echo esc_attr( implode( ' ', $input_classes ) ); ?>"
 							   placeholder="<?php esc_attr_e( 'Start typing to search', 'simple-sales-tax' ); ?>" type="text"
 							   data-list=".sst-tic-list">

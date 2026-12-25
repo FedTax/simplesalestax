@@ -2,7 +2,6 @@
 namespace TaxCloud_V3;
 
 use SST_Settings;
-use WP_Error;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -33,7 +32,7 @@ class Exemptions extends RequestBase {
 	 * @since 8.4.2
 	 */
 	public function get_api_url() {
-		return self::API_BASE_URL . 'tax/connections/' . $this->connection_id . '/exemption-certificates';
+		return $this->get_api_base_url() . '/tax/connections/' . rawurlencode( (string) $this->connection_id ) . '/exemption-certificates';
 	}
 
 	/**
@@ -43,7 +42,7 @@ class Exemptions extends RequestBase {
 	 * @since 8.4.2
 	 */
 	public function get_fetch_api_url() {
-		return self::API_BASE_URL . 'tax/exemption-certificates';
+		return $this->get_api_base_url() . '/tax/exemption-certificates';
 	}
 
 	/**
@@ -51,35 +50,31 @@ class Exemptions extends RequestBase {
 	 *
 	 * @param array $args Request arguments.
 	 *
-	 * @return array|WP_Error Certificate response on success, WP_Error on failure.
+	 * @return array|\WP_Error Certificate response on success, \WP_Error on failure.
 	 * @since 8.4.2
 	 */
 	public function create_certificate( $args ) {
-		if ( is_wp_error( $this->get_auth_token() ) ) {
-			return $this->get_auth_token();
+		if ( ! is_array( $args ) ) {
+			return new \WP_Error( 'sst_v3_exemptions_invalid_request', 'Certificate data must be an array.' );
 		}
 
-		$response = HttpClient::post( $this->get_api_url(), array(
-			'headers' => array(
-				'Authorization' => 'Bearer ' . $this->get_auth_token(),
-				'Content-Type'  => 'application/json',
-			),
-			'body'      => wp_json_encode( $args ),
-			'sst_retry' => false,
+		foreach ( array( 'address', 'customerBusinessType', 'customerId', 'customerName', 'reason', 'reasonDescription', 'states' ) as $required_field ) {
+			if ( ! isset( $args[ $required_field ] ) || '' === $args[ $required_field ] || array() === $args[ $required_field ] ) {
+				return new \WP_Error( 'sst_v3_exemptions_invalid_request', sprintf( 'Certificate field %s is required.', $required_field ) );
+			}
+		}
+
+		$token = $this->get_auth_token();
+		if ( \is_wp_error( $token ) ) {
+			return $token;
+		}
+
+		$response = HttpClient::request( __FUNCTION__, 'POST', $this->get_api_url(), array(
+			'headers' => $this->get_request_headers( $token ),
+			'body'    => \wp_json_encode( $args ),
 		) );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
-		}
-
-		$code = wp_remote_retrieve_response_code( $response );
-		$body = wp_remote_retrieve_body( $response );
-
-		if ( $code >= 400 ) {
-			return new WP_Error( 'sst_v3_exemptions_error', 'Failed to create certificate: ' . $body );
-		}
-
-		return json_decode( $body, true );
+		return $this->parse_json_response( $response, 'sst_v3_exemptions_error', 'Failed to create certificate: ' );
 	}
 
 	/**
@@ -87,11 +82,11 @@ class Exemptions extends RequestBase {
 	 *
 	 * @param array $args Optional query args.
 	 *
-	 * @return array|WP_Error Certificates array on success, WP_Error on failure.
+	 * @return array|\WP_Error Certificates array on success, WP_Error on failure.
 	 * @since 8.4.2
 	 */
 	public function get_certificates( $args = array() ) {
-		$token = self::get_auth_token();
+		$token = $this->get_auth_token();
 		
 		if ( is_wp_error( $token ) ) {
 			return $token;
@@ -99,28 +94,82 @@ class Exemptions extends RequestBase {
 
 		$url = $this->get_fetch_api_url();
 		if ( ! empty( $args ) ) {
-			$url = add_query_arg( $args, $url );
+			$query_args = array();
+			foreach ( $args as $key => $value ) {
+				if ( is_bool( $value ) ) {
+					$query_args[ $key ] = $value ? 'true' : 'false';
+				} elseif ( is_string( $value ) ) {
+					$query_args[ $key ] = rawurlencode( $value );
+				} elseif ( is_scalar( $value ) || is_null( $value ) ) {
+					$query_args[ $key ] = $value;
+				} else {
+					return new \WP_Error( 'sst_v3_exemptions_invalid_request', 'Certificate query parameters must be scalar values.' );
+				}
+			}
+			$url = add_query_arg( $query_args, $url );
 		}
 
-		$response = HttpClient::get( $url, array(
-			'headers' => array(
-				'Authorization' => 'Bearer ' . $token,
-				'Content-Type'  => 'application/json',
-			),
+		$response = HttpClient::request( __FUNCTION__, 'GET', $url, array(
+			'headers' => $this->get_request_headers( $token ),
 		) );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
+		return $this->parse_json_response( $response, 'sst_v3_exemptions_error', 'Failed to retrieve certificates: ' );
+	}
+
+	/**
+	 * Get exemption certificates for multiple customer IDs in parallel.
+	 *
+	 * @param array $customer_ids Array of customer IDs.
+	 *
+	 * @return array Combined array of certificate items.
+	 * @since 8.4.2
+	 */
+	public function get_certificates_for_customer_ids( array $customer_ids ) {
+		$customer_ids = array_values( array_unique( array_filter( array_map( 'strval', $customer_ids ) ) ) );
+
+		if ( empty( $customer_ids ) ) {
+			return array();
 		}
 
-		$code = wp_remote_retrieve_response_code( $response );
-		$body = wp_remote_retrieve_body( $response );
+		$all_items = array();
 
-		if ( $code >= 400 ) {
-			return new WP_Error( 'sst_v3_exemptions_error', 'Failed to retrieve certificates: ' . $body );
+		foreach ( $customer_ids as $cid ) {
+			$cursor       = '';
+			$seen_cursors = array();
+
+			do {
+				$query = array(
+					'connectionId' => $this->connection_id,
+					'customerId'   => $cid,
+					'limit'        => 100,
+				);
+
+				if ( '' !== $cursor ) {
+					$query['cursor'] = $cursor;
+				}
+
+				$response = $this->get_certificates( $query );
+				if ( is_wp_error( $response ) ) {
+					break;
+				}
+
+				if ( isset( $response['items'] ) && is_array( $response['items'] ) ) {
+					foreach ( $response['items'] as $item ) {
+						$all_items[] = $item;
+					}
+				}
+
+				$next_cursor = isset( $response['nextCursor'] ) ? (string) $response['nextCursor'] : '';
+				if ( '' === $next_cursor || isset( $seen_cursors[ $next_cursor ] ) ) {
+					break;
+				}
+
+				$seen_cursors[ $next_cursor ] = true;
+				$cursor = $next_cursor;
+			} while ( true );
 		}
 
-		return json_decode( $body, true );
+		return $all_items;
 	}
 
 	/**
@@ -128,60 +177,51 @@ class Exemptions extends RequestBase {
 	 *
 	 * @param string $certificate_id Certificate ID.
 	 *
-	 * @return array|WP_Error Certificate array on success, WP_Error on failure.
+	 * @return array|\WP_Error Certificate array on success, WP_Error on failure.
 	 * @since 8.4.2
 	 */
 	public function get_certificate( $certificate_id ) {
-		$token = self::get_auth_token();
+		if ( '' === (string) $certificate_id ) {
+			return new \WP_Error( 'sst_v3_exemptions_invalid_request', 'A certificate ID is required.' );
+		}
+
+		$token = $this->get_auth_token();
 		
 		if ( is_wp_error( $token ) ) {
 			return $token;
 		}
 
-		$url = $this->get_fetch_api_url() . '/' . $certificate_id;
+		$url = $this->get_api_url() . '/' . rawurlencode( (string) $certificate_id );
 
-		$response = HttpClient::get( $url, array(
-			'headers' => array(
-				'Authorization' => 'Bearer ' . $token,
-				'Content-Type'  => 'application/json',
-			),
+		$response = HttpClient::request( __FUNCTION__, 'GET', $url, array(
+			'headers' => $this->get_request_headers( $token ),
 		) );
 
-		if ( is_wp_error( $response ) ) {
-			return $response;
-		}
-
-		$code = wp_remote_retrieve_response_code( $response );
-		$body = wp_remote_retrieve_body( $response );
-
-		if ( $code >= 400 ) {
-			return new WP_Error( 'sst_v3_exemptions_error', 'Failed to retrieve certificate: ' . $body );
-		}
-
-		return json_decode( $body, true );
+		return $this->parse_json_response( $response, 'sst_v3_exemptions_error', 'Failed to retrieve certificate: ' );
 	}
 
 	/**
 	 * Delete a certificate.
 	 *
 	 * @param string $certificate_id Certificate ID.
+	 *
+	 * @return bool|\WP_Error
 	 */
 	public function delete_certificate( $certificate_id ) {
-		$token = self::get_auth_token();
+		if ( '' === (string) $certificate_id ) {
+			return new \WP_Error( 'sst_v3_exemptions_invalid_request', 'A certificate ID is required.' );
+		}
+
+		$token = $this->get_auth_token();
 		
 		if ( is_wp_error( $token ) ) {
 			return $token;
 		}
 
-		$url = $this->get_api_url() . '/' . $certificate_id;
+		$url = $this->get_api_url() . '/' . rawurlencode( (string) $certificate_id );
 
-		$response = HttpClient::request( 'DELETE', $url, array(
-			'method'  => 'DELETE',
-			'headers' => array(
-				'Authorization' => 'Bearer ' . $token,
-				'Content-Type'  => 'application/json',
-			),
-			'sst_retry' => false,
+		$response = HttpClient::request( __FUNCTION__, 'DELETE', $url, array(
+			'headers' => $this->get_request_headers( $token ),
 		) );
 
 		if ( is_wp_error( $response ) ) {
@@ -191,8 +231,8 @@ class Exemptions extends RequestBase {
 		$code = wp_remote_retrieve_response_code( $response );
 		$body = wp_remote_retrieve_body( $response );
 
-		if ( $code >= 400 ) {
-			return new WP_Error( 'sst_v3_exemptions_error', 'Failed to delete certificate: ' . $body );
+		if ( $code < 200 || $code >= 300 ) {
+			return new \WP_Error( 'sst_v3_exemptions_error', 'Failed to delete certificate: ' . $body );
 		}
 
 		return true;

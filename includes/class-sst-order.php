@@ -7,6 +7,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 use \TaxCloud\ExemptionCertificate;
 use \TaxCloud\ExemptionCertificateBase;
 
+require_once __DIR__ . '/class-sst-taxcloud-transport.php';
+
 /**
  * Order.
  *
@@ -17,6 +19,14 @@ use \TaxCloud\ExemptionCertificateBase;
  * @since   5.0
  */
 class SST_Order extends SST_Abstract_Cart {
+	/** Certificate data classes used by orders saved before SST 7.0. */
+	private const LEGACY_CERTIFICATE_CLASSES = array(
+		'TaxCloud\ExemptionCertificateBase',
+		'TaxCloud\ExemptionCertificate',
+		'TaxCloud\ExemptionCertificateDetail',
+		'TaxCloud\ExemptState',
+		'TaxCloud\TaxID',
+	);
 
 	/**
 	 * Prefix for meta keys.
@@ -37,6 +47,8 @@ class SST_Order extends SST_Abstract_Cart {
 		'exempt_cert'          => '',
 		'single_purchase_cert' => null,
 		'status'               => 'pending',
+		'renewal_quote_hash'   => '',
+		'renewal_capture_hash' => '',
 	);
 
 	/**
@@ -47,14 +59,18 @@ class SST_Order extends SST_Abstract_Cart {
 	 */
 	protected $order = null;
 
+	/** @var bool Replace copied rates when a renewal item receives a TaxCloud quote. */
+	private $replace_copied_taxes;
+
 	/**
 	 * Constructor.
 	 *
-	 * @param mixed $order Order ID or WC_Order instance.
+	 * @param mixed $order                Order ID or WC_Order instance.
+	 * @param bool  $replace_copied_taxes Whether TaxCloud quotes replace copied renewal rates.
 	 *
 	 * @since 5.0
 	 */
-	public function __construct( $order ) {
+	public function __construct( $order, $replace_copied_taxes = false ) {
 		if ( is_numeric( $order ) ) {
 			$this->order = wc_get_order( $order );
 		} else {
@@ -63,7 +79,327 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 		}
 
+		$this->replace_copied_taxes = $replace_copied_taxes;
+
 		parent::__construct();
+	}
+
+	/**
+	 * Recalculate tax and remove a saved certificate if no package used it.
+	 *
+	 * @return bool
+	 */
+	public function calculate_taxes() {
+		// Captured lookup data is needed for returns and must not be replaced
+		// when an order is edited or its totals are recalculated.
+		if ( 'pending' !== $this->get_taxcloud_status() || 0 < $this->order->get_total_refunded() ) {
+			return true;
+		}
+
+		$result = parent::calculate_taxes();
+		if ( ! $result && $this->replace_copied_taxes && $this->is_integration_active() ) {
+			// An earlier package may have been quoted before a later package failed.
+			$this->update_taxes();
+		}
+
+		$certificate_id = $this->get_certificate_id();
+
+		if ( ! $result || ! $certificate_id ) {
+			return $result;
+		}
+
+		$packages = $this->get_packages();
+		if ( ! $packages ) {
+			return $result;
+		}
+
+		foreach ( $packages as $package ) {
+			if (
+				! empty( $package['certificate_id'] )
+				&& (
+					SST_SINGLE_PURCHASE_CERT_ID === $certificate_id
+					|| $certificate_id === $package['certificate_id']
+				)
+			) {
+				return $result;
+			}
+		}
+
+		$this->set_certificate_id( '' );
+		return $result;
+	}
+
+	/**
+	 * Calculate the total a renewal gateway will charge. Renewals outside
+	 * TaxCloud's US coverage (international or no country) and Data Import
+	 * keep WooCommerce's own taxes.
+	 *
+	 * @throws RuntimeException When an applicable real-time quote is incomplete.
+	 */
+	public function calculate_renewal_totals() {
+		$requires_quote = $this->is_integration_active() && 'data_mover' !== sst_integration_mode();
+		for ( $attempt = 0; $attempt < 2; ++$attempt ) {
+			$this->set_packages( array() );
+			$calculated  = $this->calculate_taxes();
+			$packages    = $this->get_packages();
+			$fingerprint = ( $requires_quote && $calculated && $this->has_capturable_packages( $packages ) )
+				? $this->get_renewal_order_fingerprint()
+				: '';
+			if ( '' !== $fingerprint ) {
+				$this->update_meta( 'renewal_quote_hash', $fingerprint );
+				$this->update_meta( 'renewal_capture_hash', $this->get_renewal_order_fingerprint( true ) );
+			}
+			$this->order->calculate_totals( false );
+
+			// Totals hooks can apply discounts even with WooCommerce taxes turned off.
+			$inputs_changed = '' !== $fingerprint && ! hash_equals( $fingerprint, $this->get_renewal_order_fingerprint() );
+			if ( ! $inputs_changed ) {
+				break;
+			}
+		}
+
+		if ( ! $requires_quote ) {
+			return;
+		}
+
+		$country = $this->order->get_shipping_country() ?: $this->order->get_billing_country();
+		if ( ! $packages && 'US' !== $country ) {
+			return;
+		}
+
+		if ( ! $calculated || $inputs_changed || ! $this->renewal_quote_matches_order( $packages ) ) {
+			if ( '' !== $fingerprint ) {
+				$this->set_packages( array() );
+				if ( method_exists( $this->order, 'save' ) ) {
+					$this->order->save();
+				}
+			}
+			throw new RuntimeException( __( 'TaxCloud could not confirm the tax for this renewal. Recalculate the order tax and verify the total before retrying payment.', 'simple-sales-tax' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
+		}
+	}
+
+	/**
+	 * Whether this renewal already has a TaxCloud quote matching its current items,
+	 * addresses, and tax, or legitimately falls outside real-time US coverage.
+	 *
+	 * @return bool
+	 */
+	public function has_valid_renewal_quote() {
+		if ( ! $this->is_integration_active() || 'data_mover' === sst_integration_mode() ) {
+			return true;
+		}
+
+		$packages = $this->get_packages();
+		$country  = $this->order->get_shipping_country() ?: $this->order->get_billing_country();
+		if ( ! $packages && 'US' !== $country ) {
+			return true;
+		}
+
+		return $this->renewal_quote_matches_order( $packages );
+	}
+
+	/**
+	 * Check every saved quote line, including valid zero amounts, against the order.
+	 *
+	 * @param array $packages      Saved TaxCloud quote packages.
+	 * @param bool  $paid_capture  Whether the saved quote is being captured for a paid sale.
+	 * @return bool
+	 */
+	private function renewal_quote_matches_order( $packages, $paid_capture = false ) {
+		if ( ! $this->has_capturable_packages( $packages ) ) {
+			return false;
+		}
+
+		$capture_hash = $paid_capture ? (string) $this->get_meta( 'renewal_capture_hash' ) : '';
+		$saved_hash   = '' !== $capture_hash ? $capture_hash : (string) $this->get_meta( 'renewal_quote_hash' );
+		if ( '' !== $saved_hash ) {
+			$current_hash = $this->get_renewal_order_fingerprint( '' !== $capture_hash );
+			if ( '' !== $current_hash && ! hash_equals( $saved_hash, $current_hash ) ) {
+				return false;
+			}
+		}
+
+		$decimals          = wc_get_price_decimals();
+		$round_at_subtotal = function_exists( 'get_option' ) && 'yes' === get_option( 'woocommerce_tax_round_at_subtotal' );
+		$quoted            = 0.0;
+		foreach ( $packages as $package ) {
+			$response = $package['response'] ?? null;
+			$amounts  = is_array( $response ) ? ( $response[ $package['cart_id'] ] ?? null ) : null;
+			if ( ! is_array( $amounts ) || empty( $package['cart_items'] ) || ! is_array( $package['cart_items'] ) || count( $amounts ) !== count( $package['cart_items'] ) ) {
+				return false;
+			}
+			foreach ( $package['cart_items'] as $index => $item ) {
+				$amount = $amounts[ $item['index'] ?? $index ] ?? null;
+				if ( ! is_numeric( $amount ) || ! is_finite( (float) $amount ) ) {
+					return false;
+				}
+				$line_tax = (float) $amount;
+				if ( ! $round_at_subtotal ) {
+					$line_tax = function_exists( 'wc_round_tax_total' )
+						? (float) wc_round_tax_total( $line_tax )
+						: round( $line_tax, $decimals );
+				}
+				$quoted += $line_tax;
+			}
+		}
+
+		$precision = function_exists( 'wc_get_rounding_precision' ) ? wc_get_rounding_precision() : max( $decimals + 2, 6 );
+		return round( round( $quoted, $precision ), $decimals ) === round( (float) $this->order->get_total_tax(), $decimals );
+	}
+
+	/**
+	 * Build a deterministic fingerprint of the taxable order inputs used for a renewal quote.
+	 *
+	 * Detects post-quote price, quantity, shipping, fee, address, or exemption mutations
+	 * even when tax remains $0 or the caller invokes calculate_totals( false ).
+	 *
+	 * @param bool $paid_capture Whether to omit inputs that can change without affecting the paid sale.
+	 * @return string Empty string when order items cannot be inspected.
+	 */
+	private function get_renewal_order_fingerprint( $paid_capture = false ) {
+		if ( ! method_exists( $this->order, 'get_items' ) ) {
+			return '';
+		}
+
+		$decimals = wc_get_price_decimals();
+		$items    = array();
+		foreach ( $this->order->get_items( array( 'line_item', 'fee', 'shipping' ) ) as $item ) {
+			$type = method_exists( $item, 'get_type' ) ? (string) $item->get_type() : ( isset( $item->type ) ? (string) $item->type : '' );
+
+			if ( method_exists( $item, 'get_total' ) ) {
+				$raw_total = round( (float) $item->get_total(), $decimals );
+			} elseif ( isset( $item->total ) ) {
+				$raw_total = round( (float) $item->total, $decimals );
+			} else {
+				$raw_total = 0.0;
+			}
+			// Format numbers as canonical strings so hashes stay identical across SAPIs
+			// with different PHP serialize_precision settings (e.g. PHP-FPM 17 vs CLI -1).
+			$total = number_format( 0.0 === $raw_total ? 0.0 : $raw_total, $decimals, '.', '' );
+
+			// Omit volatile database item IDs so unsaved items assigned IDs during save()
+			// do not invalidate the fingerprint.
+			$entry = array(
+				'type'  => $type,
+				'total' => $total,
+			);
+
+			if ( 'line_item' === $type ) {
+				$raw_qty               = method_exists( $item, 'get_quantity' ) ? (float) $item->get_quantity() : 1.0;
+				$entry['product_id']   = method_exists( $item, 'get_product_id' ) ? (int) $item->get_product_id() : 0;
+				$entry['variation_id'] = method_exists( $item, 'get_variation_id' ) ? (int) $item->get_variation_id() : 0;
+				$entry['quantity']     = rtrim( rtrim( number_format( 0.0 === $raw_qty ? 0.0 : $raw_qty, 6, '.', '' ), '0' ), '.' );
+				// WooCommerce reads a product line's tax status from the current catalog.
+				if ( ! $paid_capture && method_exists( $item, 'get_tax_status' ) ) {
+					$entry['tax_status'] = (string) $item->get_tax_status();
+				}
+			} elseif ( 'shipping' === $type ) {
+				$entry['method_id'] = method_exists( $item, 'get_method_id' ) ? (string) $item->get_method_id() : '';
+			} elseif ( 'fee' === $type ) {
+				$entry['name'] = method_exists( $item, 'get_name' ) ? (string) $item->get_name() : ( isset( $item->name ) ? (string) $item->name : '' );
+				if ( method_exists( $item, 'get_tax_status' ) ) {
+					$entry['tax_status'] = (string) $item->get_tax_status();
+				}
+			}
+
+			$items[] = $entry;
+		}
+
+		usort(
+			$items,
+			static function ( $a, $b ) {
+				return strcmp( (string) wp_json_encode( $a ), (string) wp_json_encode( $b ) );
+			}
+		);
+
+		$shipping_methods = array(
+			'get_shipping_country',
+			'get_shipping_address_1',
+			'get_shipping_address_2',
+			'get_shipping_city',
+			'get_shipping_state',
+			'get_shipping_postcode',
+		);
+		$addresses        = array();
+		foreach ( $shipping_methods as $method ) {
+			$addresses[ $method ] = method_exists( $this->order, $method ) ? (string) $this->order->{$method}() : '';
+		}
+
+		if ( $this->should_include_billing_in_renewal_fingerprint( $addresses ) ) {
+			$billing_methods = array(
+				'get_billing_country',
+				'get_billing_address_1',
+				'get_billing_address_2',
+				'get_billing_city',
+				'get_billing_state',
+				'get_billing_postcode',
+			);
+			foreach ( $billing_methods as $method ) {
+				$addresses[ $method ] = method_exists( $this->order, $method ) ? (string) $this->order->{$method}() : '';
+			}
+		}
+
+		if ( $paid_capture ) {
+			foreach ( array( 'get_shipping', 'get_billing' ) as $prefix ) {
+				$street_key = $prefix . '_address_1';
+				$street     = trim( $addresses[ $street_key ] ?? '' );
+				if ( '' !== $street ) {
+					// Unit details and street formatting can be corrected after payment.
+					$addresses[ $street_key ] = strtolower( preg_replace( '/\s+/', ' ', $street ) );
+					unset( $addresses[ $prefix . '_address_2' ] );
+				}
+			}
+		}
+
+		return md5(
+			wp_json_encode(
+				array(
+					'items'     => $items,
+					'addresses' => $addresses,
+					'cert'      => (string) $this->get_certificate_id(),
+				)
+			)
+		);
+	}
+
+	/**
+	 * Whether the billing address can affect TaxCloud calculation for this renewal order.
+	 *
+	 * Physical renewals with a shipping address only send the shipping destination to TaxCloud,
+	 * so card/gateway billing updates (e.g. during order-pay) should not invalidate the quote.
+	 *
+	 * @param array $shipping_addresses Collected shipping address fields.
+	 *
+	 * @return bool
+	 */
+	private function should_include_billing_in_renewal_fingerprint( $shipping_addresses ) {
+		if ( '' === $shipping_addresses['get_shipping_country'] || '' === $shipping_addresses['get_shipping_state'] ) {
+			return true;
+		}
+
+		$virtual_uses_billing = 'yes' !== SST_Settings::get( 'disable_virtual_split' );
+		$check_one_time_ship  = class_exists( 'WC_Subscriptions_Product' ) && method_exists( 'WC_Subscriptions_Product', 'needs_one_time_shipping' );
+
+		foreach ( $this->order->get_items( 'line_item' ) as $item ) {
+			if ( ! is_object( $item ) || ! method_exists( $item, 'get_product' ) ) {
+				continue;
+			}
+
+			$product = $item->get_product();
+			if ( ! is_object( $product ) ) {
+				continue;
+			}
+
+			if ( $virtual_uses_billing && method_exists( $product, 'needs_shipping' ) && ! $product->needs_shipping() ) {
+				return true;
+			}
+
+			if ( $check_one_time_ship && WC_Subscriptions_Product::needs_one_time_shipping( $product ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -94,7 +430,7 @@ class SST_Order extends SST_Abstract_Cart {
 	protected function should_do_lookup( $package ) {
 		return (
 			'pending' === $this->get_taxcloud_status() &&
-			0 === (int) $this->order->get_total_refunded()
+			0.0 === (float) $this->order->get_total_refunded()
 		);
 	}
 
@@ -137,6 +473,14 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		$this->update_meta( 'packages', $packages );
+		// Replacing packages outside calculate_renewal_totals() (e.g. a customer
+		// paying an existing renewal order via Checkout) must not leave a stale
+		// pre-checkout renewal fingerprints behind.
+		foreach ( array( 'renewal_quote_hash', 'renewal_capture_hash' ) as $key ) {
+			if ( '' !== (string) $this->get_meta( $key ) ) {
+				$this->update_meta( $key, '' );
+			}
+		}
 	}
 
 	/**
@@ -149,7 +493,7 @@ class SST_Order extends SST_Abstract_Cart {
 	 * @since 5.0
 	 */
 	protected function transform_items( $cart_items ) {
-		return sst_format_order_items( $cart_items );
+		return apply_filters( 'sst_order_package_items', sst_format_order_items( $cart_items ), $cart_items );
 	}
 
 	/**
@@ -162,11 +506,13 @@ class SST_Order extends SST_Abstract_Cart {
 		$packages = array();
 		$items    = $this->transform_items( $this->order->get_items() );
 
-		/* Create a virtual package for all items that don't need shipping */
-		$virtual_package = $this->create_virtual_package( $items );
-		if ( $virtual_package ) {
-			$packages[] = $virtual_package;
-			SST_Logger::order_log( __( 'Virtual package created.', 'simple-sales-tax' ), $this->order->get_id() );
+		/* Create a virtual package for all items that don't need shipping unless virtual split is disabled */
+		if ( 'yes' !== SST_Settings::get( 'disable_virtual_split' ) ) {
+			$virtual_package = $this->create_virtual_package( $items );
+			if ( $virtual_package ) {
+				$packages[] = $virtual_package;
+				SST_Logger::order_log( __( 'Virtual package created.', 'simple-sales-tax' ), $this->order->get_id() );
+			}
 		}
 
 		/* Create an additional package for each shipping method. */
@@ -178,6 +524,8 @@ class SST_Order extends SST_Abstract_Cart {
 
 			foreach ( $package_items as $contents ) {
 				$method = current( $ship_methods );
+				$method_taxes = is_object( $method ) && method_exists( $method, 'get_taxes' ) ? $method->get_taxes() : array();
+				$shipping_taxes = isset( $method_taxes['total'] ) && is_array( $method_taxes['total'] ) ? $method_taxes['total'] : array();
 
 				/* Assign shipping method to package. */
 				$package = sst_create_package(
@@ -187,7 +535,7 @@ class SST_Order extends SST_Abstract_Cart {
 							key( $ship_methods ),
 							'',
 							$method['cost'],
-							array(),
+							$shipping_taxes,
 							$method['method_id']
 						),
 						'user'     => array(
@@ -210,10 +558,15 @@ class SST_Order extends SST_Abstract_Cart {
 			 */
 			$shippable_items = array();
 			foreach ( $items as $item_id => $item ) {
-				if ( isset( $item['data'] ) && $item['data']->needs_shipping() ) {
+				if ( isset( $item['data'] ) && ( $item['sst_needs_shipping'] ?? $item['data']->needs_shipping() ) ) {
 					$shippable_items[ $item_id ] = $item;
 				}
 			}
+
+			if ( empty( $shippable_items ) || 'yes' === SST_Settings::get( 'disable_virtual_split' ) ) {
+				$shippable_items = $items;
+			}
+
 			$packages[] = sst_create_package(
 				array(
 					'contents' => $shippable_items,
@@ -242,7 +595,7 @@ class SST_Order extends SST_Abstract_Cart {
 		$virtual_items = array();
 
 		foreach ( $items as $key => $item ) {
-			if ( isset( $item['data'] ) && ! $item['data']->needs_shipping() ) {
+			if ( isset( $item['data'] ) && ! ( $item['sst_needs_shipping'] ?? $item['data']->needs_shipping() ) ) {
 				$virtual_items[ $key ] = $item;
 				unset( $items[ $key ] );
 			}
@@ -252,7 +605,7 @@ class SST_Order extends SST_Abstract_Cart {
 			return sst_create_package(
 				array(
 					'contents'    => $virtual_items,
-					'destination' => $this->get_billing_address(),
+					'destination' => sst_get_virtual_package_destination( $this->get_billing_address(), $this->get_shipping_address() ),
 					'user'        => array(
 						'ID' => $this->order->get_user_id(),
 					),
@@ -294,15 +647,20 @@ class SST_Order extends SST_Abstract_Cart {
 					$this->order
 				);
 
-				$raw_packages[ $key ]['destination'] = array(
-					'country'   => 'US',
-					'address'   => $pickup_address->getAddress1(),
-					'address_2' => $pickup_address->getAddress2(),
-					'city'      => $pickup_address->getCity(),
-					'state'     => $pickup_address->getState(),
-					'postcode'  => $pickup_address->getZip5(),
-				);
-			} elseif ( ! isset( $package['destination'] ) ) {
+				// Keep the customer destination when no pickup address is available.
+				if ( ! is_null( $pickup_address ) ) {
+					$raw_packages[ $key ]['destination'] = array(
+						'country'   => 'US',
+						'address'   => $pickup_address->getAddress1(),
+						'address_2' => $pickup_address->getAddress2(),
+						'city'      => $pickup_address->getCity(),
+						'state'     => $pickup_address->getState(),
+						'postcode'  => $pickup_address->getZip5(),
+					);
+				}
+			}
+
+			if ( ! isset( $raw_packages[ $key ]['destination'] ) ) {
 				$raw_packages[ $key ]['destination'] = $this->get_shipping_address();
 			}
 		}
@@ -324,6 +682,7 @@ class SST_Order extends SST_Abstract_Cart {
 				$fee_obj = (object) array(
 					'id'     => $fee_id,
 					'amount' => $fee['line_total'],
+					'tax'    => isset( $fee['line_tax'] ) ? $fee['line_tax'] : 0,
 				);
 
 				$target_package_key = key( $packages );
@@ -354,6 +713,11 @@ class SST_Order extends SST_Abstract_Cart {
 		return apply_filters( 'wootax_order_packages', $packages, $this->order );
 	}
 
+	/** Admin, REST and renewal tax calculations record outcomes without blocking. */
+	protected function handle_address_verification( $outcome ) {
+		SST_Addresses::save_order_verification( $this->order, array( $outcome['input_hash'] => $outcome ) );
+	}
+
 	/**
 	 * Reset sales tax totals.
 	 *
@@ -365,7 +729,8 @@ class SST_Order extends SST_Abstract_Cart {
 		);
 
 		foreach ( $item_ids as $item_id ) {
-			$this->set_product_tax( $item_id, 0 );
+			// Keep other rates until TaxCloud returns a quote for the item.
+			$this->set_order_item_tax( $item_id, 0, false );
 		}
 
 		$this->update_taxes();
@@ -389,8 +754,19 @@ class SST_Order extends SST_Abstract_Cart {
 	 * @since 5.0
 	 */
 	protected function set_product_tax( $id, $tax ) {
+		$this->set_order_item_tax( $id, $tax, $this->replace_copied_taxes );
+	}
+
+	/**
+	 * Save an item's TaxCloud tax, optionally replacing the copied tax rates.
+	 *
+	 * @param mixed $id            Item ID.
+	 * @param float $tax           TaxCloud tax amount.
+	 * @param bool  $replace_rates Whether to replace the existing rates.
+	 */
+	private function set_order_item_tax( $id, $tax, $replace_rates ) {
 		$item     = $this->order->get_item( $id, false );
-		$tax_data = $item->get_taxes( 'edit' );
+		$tax_data = $replace_rates ? array() : $item->get_taxes( 'edit' );
 
 		if ( ! is_array( $tax_data ) ) {
 			$tax_data = array(
@@ -436,7 +812,7 @@ class SST_Order extends SST_Abstract_Cart {
 	/**
 	 * Sets the exemption certificate for the order.
 	 *
-	 * @param TaxCloud\ExemptionCertificateBase $certificate Exemption certificate object.
+	 * @param object $certificate Exemption certificate object.
 	 *
 	 * @since 6.0.7
 	 */
@@ -449,8 +825,10 @@ class SST_Order extends SST_Abstract_Cart {
 		);
 
 		$certificate_id = '';
-		if ( is_a( $certificate, 'TaxCloud\ExemptionCertificateBase' ) ) {
+		if ( is_object( $certificate ) && method_exists( $certificate, 'getCertificateID' ) ) {
 			$certificate_id = $certificate->getCertificateID();
+		} elseif ( is_object( $certificate ) && method_exists( $certificate, 'getCertificateId' ) ) {
+			$certificate_id = $certificate->getCertificateId();
 		}
 
 		$this->set_certificate_id( $certificate_id );
@@ -459,7 +837,7 @@ class SST_Order extends SST_Abstract_Cart {
 	/**
 	 * Get the exemption certificate to apply for this order.
 	 *
-	 * @return TaxCloud\ExemptionCertificateBase
+	 * @return TaxCloud_V3\Model\Exemption|TaxCloud\ExemptionCertificate|null
 	 * @since 7.0.0
 	 */
 	public function get_certificate() {
@@ -471,20 +849,24 @@ class SST_Order extends SST_Abstract_Cart {
 
 		if ( $cert_id === SST_SINGLE_PURCHASE_CERT_ID ) {
 			return $this->get_single_purchase_certificate();
-		} else {
-			return new ExemptionCertificateBase( $cert_id );
 		}
+
+		if ( 'v3' === sst_get_api_version() ) {
+			return new \TaxCloud_V3\Model\Exemption( $cert_id );
+		}
+
+		return new ExemptionCertificateBase( $cert_id );
 	}
 
 	/**
 	 * Set the single-purchase exemption certificate for the order.
 	 *
-	 * @param TaxCloud\ExemptionCertificate Single-purchase exemption certificate object.
+	 * @param object $certificate Single-purchase exemption certificate object.
 	 *
 	 * @since 8.0.0
 	 */
 	public function set_single_purchase_certificate( $certificate ) {
-		if ( ! is_a( $certificate, 'TaxCloud\ExemptionCertificate' ) ) {
+		if ( ! is_object( $certificate ) || ! method_exists( $certificate, 'getDetail' ) ) {
 			return;
 		}
 		$this->update_meta(
@@ -527,11 +909,11 @@ class SST_Order extends SST_Abstract_Cart {
 
 		// Prior to SST 7.0 we saved the entire certificate object.
 		// Now we just save the certificate ID.
-		if ( is_a( $certificate_or_id, 'TaxCloud\ExemptionCertificateBase' ) ) {
-			return $certificate_or_id->getCertificateID();
+		if ( $certificate_or_id instanceof ExemptionCertificateBase ) {
+			$certificate_or_id = $certificate_or_id->getCertificateID();
 		}
 
-		return $certificate_or_id;
+		return is_string( $certificate_or_id ) ? $certificate_or_id : '';
 	}
 
 	/**
@@ -586,14 +968,7 @@ class SST_Order extends SST_Abstract_Cart {
 	 * @since 5.5
 	 */
 	protected function get_billing_address() {
-		return array(
-			'country'   => $this->order->get_billing_country(),
-			'address'   => $this->order->get_billing_address_1(),
-			'address_2' => $this->order->get_billing_address_2(),
-			'city'      => $this->order->get_billing_city(),
-			'state'     => $this->order->get_billing_state(),
-			'postcode'  => $this->order->get_billing_postcode(),
-		);
+		return sst_get_order_billing_address( $this->order );
 	}
 
 	/**
@@ -613,26 +988,50 @@ class SST_Order extends SST_Abstract_Cart {
 	 * the sst_update_50_order_data update routine. It should generally not be
 	 * used elsewhere.
 	 *
-	 * @return TaxCloud\Address|NULL
+	 * @return TaxCloud_V3\Model\Address|NULL
 	 * @since 5.0
 	 */
 	public function get_destination_address() {
 		$raw_address = $this->get_shipping_address();
 
 		try {
-			$address = new TaxCloud\Address(
-				$raw_address['address'],
-				$raw_address['address_2'],
-				$raw_address['city'],
-				$raw_address['state'],
-				substr( $raw_address['postcode'], 0, 5 )
-			);
+			if ( 'v3' === sst_get_api_version() ) {
+				$address = new \TaxCloud_V3\Model\Address(
+					array(
+						'city'        => $raw_address['city'],
+						'countryCode' => isset( $raw_address['country'] ) ? $raw_address['country'] : 'US',
+						'line1'       => $raw_address['address'],
+						'line2'       => isset( $raw_address['address_2'] ) ? $raw_address['address_2'] : '',
+						'state'       => $raw_address['state'],
+						'zip'         => $raw_address['postcode'],
+					)
+				);
+			} else {
+				$address = new TaxCloud\Address(
+					$raw_address['address'],
+					isset( $raw_address['address_2'] ) ? $raw_address['address_2'] : '',
+					$raw_address['city'],
+					$raw_address['state'],
+					substr( $raw_address['postcode'], 0, 5 ),
+					substr( preg_replace( '/[^0-9]/', '', $raw_address['postcode'] ), 5, 4 ) ?: null
+				);
+			}
 
 			// Logging
 			SST_Logger::order_log( __( 'Verifying destination address.', 'simple-sales-tax' ), $this->order->get_id(), $address );
 
-			return SST_Addresses::verify_address( $address );
+			$address = SST_Addresses::verify_address( $address, $outcome );
+			$this->handle_address_verification( $outcome );
+			return $address;
 		} catch ( Exception $ex ) {
+			if ( empty( $raw_address['postcode'] ) ) {
+				$this->handle_address_verification( array(
+					'input_hash' => md5( wp_json_encode( $raw_address ) ),
+					'status'     => 'skipped',
+					'reason'     => 'missing_street_or_zip',
+					'changes'    => array(),
+				) );
+			}
 			// Logging
 			SST_Logger::order_log( __( 'Destination address is invalid.', 'simple-sales-tax' ), $this->order->get_id(), $ex->getMessage() );
 			return null;
@@ -641,6 +1040,11 @@ class SST_Order extends SST_Abstract_Cart {
 
 	/**
 	 * Get order id for given package.
+	 *
+	 * Note: This overrides SST_Abstract_Cart::get_package_order_id().
+	 * Cart-side lookup uses the MD5-hash version, while order-side capture
+	 * uses this override returning '{order_id}_{key}'. This works because
+	 * $package['cart_id'] is preserved through compress_package_data.
 	 *
 	 * @param string $package_key Package key.
 	 * @param array  $package     Package (default: array()).
@@ -676,6 +1080,23 @@ class SST_Order extends SST_Abstract_Cart {
 		// Logging
 		SST_Logger::order_log( __( 'Capturing order.', 'simple-sales-tax' ), $order->get_id() );
 
+		if ( 'data_mover' === sst_integration_mode() ) {
+			$result = $this->capture_data_import( false );
+			if ( is_wp_error( $result ) ) {
+				SST_Logger::order_log( $result->get_error_message(), $order->get_id() );
+				if ( 'sst_capture_unavailable' !== $result->get_error_code() ) {
+					$this->handle_error( sprintf( 'TaxCloud capture #%d: %s', $order->get_id(), $result->get_error_message() ) );
+				}
+				return false;
+			}
+			return true;
+		}
+
+		if ( '' !== $this->get_meta( 'data_import_upload' ) ) {
+			// An interrupted Data Import upload may already exist at TaxCloud.
+			return false;
+		}
+
 		// Capture Order In TaxCloud is disabled.
 		if ( 'no' === SST_Settings::get( 'capture_orders_in_taxcloud' ) ) {
 			// Logging
@@ -690,6 +1111,11 @@ class SST_Order extends SST_Abstract_Cart {
 			return false;
 		}
 
+		if ( ! $this->is_integration_active() ) {
+			SST_Logger::order_log( __( 'TaxCloud integration is disabled or unconfigured. Skipping order capture.', 'simple-sales-tax' ), $order->get_id() );
+			return false;
+		}
+
 		// Let devs control whether the order is captured in TaxCloud.
 		if ( ! apply_filters( 'sst_should_capture_order', true, $order, $this ) ) {
 			// Note: This is considered a success for consistency with do_refund.
@@ -698,14 +1124,9 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		$taxcloud_status = $this->get_taxcloud_status();
-		$packages        = $this->get_packages();
-
-		// Handle error cases.
 		if ( 'captured' === $taxcloud_status ) {
-			// Logging
 			SST_Logger::order_log( __( 'Order already captured.', 'simple-sales-tax' ), $order->get_id() );
-
-			if ( 'no' === SST_Settings::get( 'capture_immediately' ) ) {
+			if ( 'completed' === SST_Settings::get_capture_trigger() ) {
 				$this->handle_error(
 					sprintf(
 						/* translators: WooCommerce order ID */
@@ -714,35 +1135,66 @@ class SST_Order extends SST_Abstract_Cart {
 					)
 				);
 			}
-
 			return false;
-		} else {
-			if ( 'refunded' === $taxcloud_status ) {
-				// Logging
-				SST_Logger::order_log( __( 'Order already refunded.', 'simple-sales-tax' ), $order->get_id() );
-
-				$this->handle_error(
-					sprintf(
-						/* translators: WooCommerce order ID */
-						__( 'Failed to capture order %d: order was refunded.', 'simple-sales-tax' ),
-						$order->get_id()
-					)
-				);
-
-				return false;
-			}
 		}
-		
-		// Data Mover Mode.
-		if ( 'data_mover' === sst_integration_mode() ) {
-			// Logging
-			SST_Logger::order_log( __( 'Data Mover Mode enabled. Creating order in TaxCloud.', 'simple-sales-tax' ), $order->get_id() );
-			$created_order = $this->create_order_in_taxcloud( $packages, $order );
-			return true;
+
+		// A refund created before capture has no corresponding TaxCloud return.
+		// Its original lookup still represents the full sale.
+		if ( in_array( $taxcloud_status, array( 'refunded', 'partially_refunded' ), true ) || $order->get_refunds() ) {
+			$message = sprintf(
+				/* translators: WooCommerce order ID */
+				__( 'Failed to capture order %d: order was refunded. Review any remaining sale in TaxCloud.', 'simple-sales-tax' ),
+				$order->get_id()
+			);
+			SST_Logger::order_log( $message, $order->get_id() );
+			$this->handle_error( $message );
+			return false;
+		}
+
+		$packages = $this->get_packages();
+		if (
+			function_exists( 'wcs_order_contains_renewal' )
+			&& wcs_order_contains_renewal( $order )
+			&& ! $this->renewal_quote_matches_order( $packages, $order->is_paid() || $order->get_date_paid() )
+		) {
+			$message = __( 'TaxCloud capture skipped because the saved renewal quote is missing, incomplete, or differs from the WooCommerce order. Reconcile this order before reporting it.', 'simple-sales-tax' );
+			$order->add_order_note( $message );
+			$this->handle_error( $message );
+			return false;
+		}
+
+		if ( 'pending' === $taxcloud_status && ! $this->has_capturable_packages( $packages ) ) {
+			SST_Logger::order_log( __( 'No capturable packages found. Rebuilding packages before capture.', 'simple-sales-tax' ), $order->get_id() );
+			$packages = $this->do_lookup();
 		}
 
 		// Logging
 		SST_Logger::order_log( __( 'Capturing order packages:', 'simple-sales-tax' ), $order->get_id(), $packages );
+
+		if ( ! $this->has_capturable_packages( $packages ) ) {
+			$this->handle_error(
+				sprintf(
+					/* translators: WooCommerce order ID */
+					__( 'Failed to capture order %d: no TaxCloud lookup packages were found.', 'simple-sales-tax' ),
+					$order->get_id()
+				)
+			);
+
+			return false;
+		}
+
+		/**
+		 * Inspect real-time lookup amounts before either API captures them.
+		 *
+		 * @param WC_Order $order    Order being captured.
+		 * @param array    $packages Saved or freshly rebuilt lookup packages.
+		 */
+		do_action( 'sst_before_order_capture', $order, $packages );
+
+		// Capture with the API that created the saved lookup package.
+		if ( 'v3' === $this->get_packages_api_version( $packages ) ) {
+			return $this->capture_order_v3( $packages, $order );
+		}
 
 		// Send AuthorizedWithCapture for all packages.
 		foreach ( $packages as $key => $package ) {
@@ -763,7 +1215,7 @@ class SST_Order extends SST_Abstract_Cart {
 				// Logging
 				SST_Logger::order_log( __( 'Sending AuthorizedWithCapture request.', 'simple-sales-tax' ), $order->get_id(), wp_json_encode( $request ) );
 
-				TaxCloud()->AuthorizedWithCapture( $request );
+				SST_TaxCloud_Transport::for_order( $order->get_id(), static fn() => TaxCloud()->AuthorizedWithCapture( $request ) );
 
 				// Logging
 				SST_Logger::order_log( __( 'AuthorizedWithCapture request successfully sent.', 'simple-sales-tax' ), $order->get_id(), $request );
@@ -795,6 +1247,58 @@ class SST_Order extends SST_Abstract_Cart {
 	}
 
 	/**
+	 * Determine whether saved lookup packages contain the data needed to capture.
+	 *
+	 * @param array $packages Saved TaxCloud lookup packages.
+	 *
+	 * @return bool True if all packages can be captured.
+	 */
+	protected function has_capturable_packages( $packages ) {
+		if ( empty( $packages ) || ! is_array( $packages ) ) {
+			return false;
+		}
+
+		foreach ( $packages as $package ) {
+			if (
+				! isset( $package['customer_id'], $package['cart_id'] )
+				|| '' === $package['customer_id']
+				|| '' === $package['cart_id']
+			) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Get the API version used to create a set of saved packages.
+	 *
+	 * Packages created before the API switch was introduced have no version
+	 * marker and must remain on V1. The itemId fallback identifies packages
+	 * produced by the existing V3 Data Import format.
+	 *
+	 * @param array $packages Saved TaxCloud lookup packages.
+	 *
+	 * @return string V1 or V3.
+	 */
+	protected function get_packages_api_version( $packages ) {
+		foreach ( (array) $packages as $package ) {
+			if ( isset( $package['api_version'] ) ) {
+				return 'v3' === $package['api_version'] ? 'v3' : 'v1';
+			}
+
+			foreach ( (array) ( $package['cart_items'] ?? array() ) as $cart_item ) {
+				if ( isset( $cart_item['itemId'] ) ) {
+					return 'v3';
+				}
+			}
+		}
+
+		return 'v1';
+	}
+
+	/**
 	 * Send Returned request to fully or partially refund an order.
 	 *
 	 * @param WC_Order|array $refund_or_items Refund order or array of items to
@@ -821,25 +1325,21 @@ class SST_Order extends SST_Abstract_Cart {
 			return true;
 		}
 
-		if ( 'captured' !== $this->get_taxcloud_status() ) {
-			// Logging
-			SST_Logger::order_log( __( 'Order must be captured first.', 'simple-sales-tax' ), $order->get_id() );
-
-			$this->handle_error(
-				sprintf(
-					/* translators: WooCommerce order ID */
-					__( "Can't refund order %d: order must be completed first.", 'simple-sales-tax' ),
-					$order->get_id()
-				)
+		if ( ! in_array( $this->get_taxcloud_status(), array( 'captured', 'partially_refunded' ), true ) ) {
+			$message = sprintf(
+				/* translators: WooCommerce order ID */
+				__( 'Could not sync the refund for order %d: the order has not been captured in TaxCloud. Review the sale and refund together before reporting any remaining amount.', 'simple-sales-tax' ),
+				$order->get_id()
 			);
+			SST_Logger::order_log( $message, $order->get_id() );
+			$order->add_order_note( $message );
+			$this->handle_error( $message );
 
 			return false;
 		}
 
 		// V3: Data Mover Mode - Refund order in TaxCloud.
-		// TODO: Handle refunds for v3. (instead of checking data_mover)
 		$data_mover = SST_Settings::get( 'data_mover' );
-		$api_version = $data_mover ? 'v3' : 'v1';
 		if ( $data_mover ) {
 			SST_Logger::order_log( __( 'Data Mover Mode enabled. Refunding using v3.', 'simple-sales-tax' ), $order->get_id() );
 		}
@@ -859,20 +1359,45 @@ class SST_Order extends SST_Abstract_Cart {
 			);
 		}
 
-		if ( empty( $items ) ) {
-			// Refund all items if items not explicitly passed.
-			$items = $order->get_items(
-				array( 'fee', 'shipping', 'line_item' )
-			);
+		$refund_id         = is_object( $refund_or_items ) && method_exists( $refund_or_items, 'get_id' ) ? $refund_or_items->get_id() : 0;
+		$refund_full_order = empty( $items );
+
+		if ( $refund_full_order && is_object( $refund_or_items ) && method_exists( $refund_or_items, 'get_amount' ) ) {
+			// An amount alone cannot tell us which prices or TICs were refunded.
+			// Use all captured lines only when this refund reverses the entire original order.
+			if ( $refund_or_items->get_amount() < $order->get_total() || $order->get_remaining_refund_amount() > 0 ) {
+				$message = sprintf(
+					/* translators: %d: WooCommerce order ID */
+					__( 'Could not sync the amount-only refund for order %d to TaxCloud. Refund specific order lines or record the return directly in TaxCloud.', 'simple-sales-tax' ),
+					$order->get_id()
+				);
+				$this->handle_error( $message );
+				$order->add_order_note( $message );
+				return false;
+			}
 		}
 
-		$refund_amounts = $this->get_refund_amounts( $items );
-
 		// Process refunds while items remain.
-		$packages = $this->get_packages();
+		$packages    = $this->get_packages();
+		$api_version = $data_mover ? 'v3' : $this->get_packages_api_version( $packages );
 
 		// Logging
 		SST_Logger::order_log( __( 'Refunding order packages:', 'simple-sales-tax' ), $order->get_id(), $packages );
+
+		if ( empty( $packages ) ) {
+			$message = sprintf(
+				/* translators: WooCommerce order ID */
+				__( 'Failed to sync refund for order %d to TaxCloud: no saved TaxCloud packages were found.', 'simple-sales-tax' ),
+				$order->get_id()
+			);
+			SST_Logger::order_log( $message, $order->get_id() );
+			$this->handle_error( $message );
+			$order->add_order_note( $message );
+			return false;
+		}
+
+		$line_ids       = $refund_full_order ? array() : $this->get_captured_line_ids( $packages );
+		$refund_amounts = $this->get_refund_amounts( $items, $line_ids );
 
 		foreach ( $packages as $package_key => $package ) {
 			$cart_items      = $package['cart_items'];
@@ -882,32 +1407,34 @@ class SST_Order extends SST_Abstract_Cart {
 			$refund_items    = array();
 
 			foreach ( $cart_items as $item_index => $cart_item ) {
-				$item_id = $api_version === 'v3' ? $cart_item['itemId'] : $cart_item['id'];
+				$item_id    = ( 'v3' === $api_version ) ? $cart_item['itemId'] : $cart_item['id'];
+				$line_id    = $line_ids[ $package_key ][ $item_index ] ?? null;
+				$refund_key = $item_id;
 
-				if ( 'shipping' === $cart_item['type'] ) {
-					$item_id = $shipping_method;
+				if ( null !== $line_id ) {
+					$refund_key = 'line:' . $line_id;
+				} elseif ( 'shipping' === $cart_item['type'] ) {
+					$refund_key = $shipping_method;
+
+					if ( 'v3' !== $api_version ) {
+						$item_id = $shipping_method;
+					}
 				}
 
-				if ( ! isset( $refund_amounts[ $item_id ] ) ) {
+				if ( (float) $cart_item['price'] <= 0 || ( ! $refund_full_order && empty( $refund_amounts[ $refund_key ] ) ) ) {
 					continue;
 				}
 
-				$refund_amount = $refund_amounts[ $item_id ];
-
-				if ( $refund_amount <= 0 ) {
-					continue;
-				}
-
-				$refund_qty = min(
+				$refund_qty = $refund_full_order ? $cart_item['qty'] : min(
 					$cart_item['qty'],
-					$refund_amount / $cart_item['price']
+					$refund_amounts[ $refund_key ] / $cart_item['price']
 				);
 
-				// Handle v3
-				if( $api_version === 'v3' ) {
+				if ( 'v3' === $api_version ) {
 					$refund_items[] = array(
-						'itemId'   => $item_id,
-						'quantity' => $refund_qty
+						'itemId'       => $item_id,
+						'quantity'     => $refund_qty,
+						'cartItemIndex' => isset( $cart_item['index'] ) ? (int) $cart_item['index'] : (int) $item_index,
 					);
 				} else {
 					$refund_items[] = new TaxCloud\CartItem(
@@ -917,69 +1444,79 @@ class SST_Order extends SST_Abstract_Cart {
 						$cart_item['price'],
 						$refund_qty
 					);
-
 				}
 				
-				$refund_amount -= $refund_qty * $cart_item['price'];
+				if ( ! $refund_full_order ) {
+					$refund_amounts[ $refund_key ] = max( 0, $refund_amounts[ $refund_key ] - $refund_qty * $cart_item['price'] );
+				}
 			}
 
 			// Logging
 			SST_Logger::order_log( __( 'Refunding order items:', 'simple-sales-tax' ), $order->get_id(), $refund_items );
 
-			// Handle v3
-			if ( ! empty( $refund_items ) && $api_version === 'v3' ) {
+			if ( ! empty( $refund_items ) ) {
 				$order_id = $this->get_package_order_id(
 					$package_key,
 					$package
 				);
 
-				// Refund class
-				$txc_refund = new TaxCloud_V3\Refunds();
+				if ( 'v3' === $api_version ) {
+					// Refund class
+					$txc_refund = new TaxCloud_V3\Refunds();
 
-				// Refund order
-				$response = $txc_refund->refund_order( $order_id, array(
-					'items' => $refund_items,
-				) );
+					// Refund order
+					$refund_args = array( 'items' => $refund_items );
+					if ( $refund_id ) {
+						$refund_args['idempotencyKey'] = 'woocommerce-refund-' . $refund_id;
+					}
 
-				if ( is_wp_error( $response ) ) {
-					SST_Logger::order_log( sprintf( __( 'Failed to refund package %s in TaxCloud.', 'simple-sales-tax' ), $order_id ), $order->get_id(), $response->get_error_message() );
-				} elseif ( ! empty( $response ) ) {
-					SST_Logger::order_log( sprintf( __( 'Refund request response for package %s in TaxCloud.', 'simple-sales-tax' ), $order_id ), $order->get_id(), $response );
-				}
+					$response = SST_TaxCloud_Transport::for_order( $order->get_id(), static fn() => $txc_refund->refund_order( $order_id, $refund_args ) );
 
-			} elseif ( ! empty( $refund_items ) ) { // Handle v1
-				$order_id = $this->get_package_order_id(
-					$package_key,
-					$package
-				);
-
-				try {
-					$request = new TaxCloud\Request\Returned(
-						$this->api_id,
-						$this->api_key,
-						$order_id,
-						$refund_items,
-						gmdate( 'c' )
-					);
-
-					// Logging
-					SST_Logger::order_log( __( 'Refund request sent.', 'simple-sales-tax' ), $order->get_id(), $request );
-
-					TaxCloud()->Returned( $request );
-				} catch ( Exception $ex ) {
-					// Logging
-					SST_Logger::order_log( __( 'Refund request failed.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
-
-					$this->handle_error(
-						sprintf(
+					if ( is_wp_error( $response ) ) {
+						/* translators: %s: TaxCloud package order ID. */
+						SST_Logger::order_log( sprintf( __( 'Failed to refund package %s in TaxCloud.', 'simple-sales-tax' ), $order_id ), $order->get_id(), $response->get_error_message() );
+						$message = sprintf(
 							/* translators: 1 - WooCommerce order ID, 2 - Error message from TaxCloud */
-							__( 'Failed to refund order %1$d: %2$s.', 'simple-sales-tax' ),
+							__( 'Failed to sync refund for order %1$d to TaxCloud: %2$s.', 'simple-sales-tax' ),
+							$order->get_id(),
+							$response->get_error_message()
+						);
+						$this->handle_error( $message );
+						$order->add_order_note( $message );
+						return false;
+					} elseif ( ! empty( $response ) ) {
+						/* translators: %s: TaxCloud package order ID. */
+						SST_Logger::order_log( sprintf( __( 'Refund request response for package %s in TaxCloud.', 'simple-sales-tax' ), $order_id ), $order->get_id(), $response );
+					}
+				} else {
+					try {
+						$request = new TaxCloud\Request\Returned(
+							$this->api_id,
+							$this->api_key,
+							$order_id,
+							$refund_items,
+							gmdate( 'c' )
+						);
+
+						// Logging
+						SST_Logger::order_log( __( 'Refund request sent.', 'simple-sales-tax' ), $order->get_id(), $request );
+
+						SST_TaxCloud_Transport::for_order( $order->get_id(), static fn() => TaxCloud()->Returned( $request ) );
+					} catch ( Exception $ex ) {
+						// Logging
+						SST_Logger::order_log( __( 'Refund request failed.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
+
+						$message = sprintf(
+							/* translators: 1 - WooCommerce order ID, 2 - Error message from TaxCloud */
+							__( 'Failed to sync refund for order %1$d to TaxCloud: %2$s.', 'simple-sales-tax' ),
 							$order->get_id(),
 							$ex->getMessage()
-						)
-					);
+						);
+						$this->handle_error( $message );
+						$order->add_order_note( $message );
 
-					return false;
+						return false;
+					}
 				}
 			}
 		}
@@ -1026,21 +1563,70 @@ class SST_Order extends SST_Abstract_Cart {
 	}
 
 	/**
+	 * Resolve captured product lines back to their WooCommerce order item IDs.
+	 * Checkout packages carry a cart key; order recalculations use the order item ID.
+	 * Older Product Bundles orders can also supply the original cart key.
+	 */
+	protected function get_captured_line_ids( $packages ) {
+		$order_items = $this->order->get_items( 'line_item' );
+		$cart_keys   = array();
+		$line_ids    = array();
+
+		foreach ( $order_items as $id => $item ) {
+			foreach ( array( '_sst_cart_item_key', '_bundle_cart_key' ) as $meta_key ) {
+				$key = $item->get_meta( $meta_key, true );
+				if ( '' !== $key ) {
+					$cart_keys[ $key ] = $id;
+				}
+			}
+		}
+
+		foreach ( $packages as $package_key => $package ) {
+			foreach ( $package['cart_items'] as $index => $line ) {
+				if ( 'line_item' !== $line['type'] || ! isset( $line['cart_id'] ) ) {
+					continue;
+				}
+
+				$key = $line['cart_id'];
+				$id  = $cart_keys[ $key ] ?? $key;
+				if ( isset( $order_items[ $id ] ) ) {
+					$item = $order_items[ $id ];
+					if ( (string) ( $item->get_variation_id() ?: $item->get_product_id() ) === (string) ( $line['itemId'] ?? $line['id'] ) ) {
+						$line_ids[ $package_key ][ $index ] = $id;
+					}
+				}
+			}
+		}
+
+		return $line_ids;
+	}
+
+	/**
 	 * Get refund amounts for each refund item.
 	 *
 	 * @since 7.0.5
      *
-	 * @param array $items Refund items.
+	 * @param array $items    Refund items.
+	 * @param array $line_ids Captured WooCommerce order line IDs by package and index.
 	 *
 	 * @return array Associative array where keys are item IDs and values
 	 *               are amounts to refund.
 	 */
-	protected function get_refund_amounts( $items ) {
+	protected function get_refund_amounts( $items, $line_ids = array() ) {
 		$refund_amounts = array();
+		$captured_ids   = array();
+		foreach ( $line_ids as $package_line_ids ) {
+			$captured_ids += array_fill_keys( $package_line_ids, true );
+		}
 
-		foreach ( $items as $item ) {
+		foreach ( $items as $id => $item ) {
 			switch ( $item->get_type() ) {
 				case 'line_item':
+					$original_id = $item->get_meta( '_refunded_item_id', true ) ?: $id;
+					if ( isset( $captured_ids[ $original_id ] ) ) {
+						$item_id = 'line:' . $original_id;
+						break;
+					}
 					$item_id = $item->get_variation_id()
 						? $item->get_variation_id()
 						: $item->get_product_id();
@@ -1060,7 +1646,7 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 
 			// Refund line item amounts are negative - use abs to get magnitude
-			$refund_amounts[ $item_id ] = abs( $item->get_total() );
+			$refund_amounts[ $item_id ] = ( $refund_amounts[ $item_id ] ?? 0 ) + abs( $item->get_total() );
 		}
 
 		return $refund_amounts;
@@ -1077,10 +1663,11 @@ class SST_Order extends SST_Abstract_Cart {
 	public function update_meta( $key, $value ) {
 		$key = self::$prefix . $key;
 
+		// The posts data store only slashes strings before WordPress recursively
+		// unslashes metadata. Serialize arrays to preserve nested backslashes.
 		if ( ! is_string( $value ) ) {
-			$value = serialize( $value ); /* $value must be a string */
+			$value = serialize( $value );
 		}
-
 		$this->order->update_meta_data( $key, $value );
 	}
 
@@ -1097,8 +1684,26 @@ class SST_Order extends SST_Abstract_Cart {
 	public function get_meta( $key = '', $single = true, $context = 'view' ) {
 		$value = $this->order->get_meta( self::$prefix . $key, $single, $context );
 
-		if ( is_string( $value ) ) {
-			$value = maybe_unserialize( sst_unslash( $value ) ); /* for WC 3.1.0+ */
+		if ( is_string( $value ) && 'exempt_cert' === $key && 0 === strpos( $value, 'O:' ) ) {
+			// Pre-7.0 orders can contain a double-serialized certificate. Never
+			// instantiate other plugins' classes from an order meta string.
+			$certificate = $this->decode_legacy_meta( $value, self::LEGACY_CERTIFICATE_CLASSES );
+			if ( $certificate instanceof ExemptionCertificateBase ) {
+				$value = $certificate;
+			}
+		} elseif ( is_string( $value ) && in_array( $key, array( 'packages', 'removed_packages' ), true ) && 0 === strpos( $value, 'a:' ) ) {
+			// Pre-7.0 packages need these data objects for compression/migration.
+			// Never allow WC_Data/WC_Product or unrelated plugin classes to wake up.
+			$packages = $this->decode_legacy_meta(
+				$value,
+				array_merge(
+					self::LEGACY_CERTIFICATE_CLASSES,
+					array( 'TaxCloud\Request\Lookup', 'TaxCloud\CartItem', 'TaxCloud\Address', 'WC_Shipping_Rate' )
+				)
+			);
+			if ( is_array( $packages ) ) {
+				$value = $packages;
+			}
 		}
 
 		if ( empty( $value ) && array_key_exists( $key, self::$defaults ) ) {
@@ -1106,6 +1711,27 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		return $value;
+	}
+
+	/**
+	 * Decode legacy metadata, retaining the same class restrictions on a retry.
+	 *
+	 * @param string $value           Serialized metadata.
+	 * @param array  $allowed_classes Legacy data classes allowed for this key.
+	 * @return mixed Decoded value, or false on failure.
+	 */
+	private function decode_legacy_meta( $value, $allowed_classes ) {
+		$options = array( 'allowed_classes' => $allowed_classes );
+		$decoded = @unserialize( $value, $options );
+		if ( false === $decoded ) {
+			// Some older WooCommerce versions left extra slashes in meta. Try the
+			// original first so valid serialized strings keep their backslashes.
+			$unslashed = sst_unslash( $value );
+			if ( $unslashed !== $value ) {
+				$decoded = @unserialize( $unslashed, $options );
+			}
+		}
+		return $decoded;
 	}
 
 	/**
@@ -1142,59 +1768,590 @@ class SST_Order extends SST_Abstract_Cart {
 	}
 
 	/**
-	 * Create order in TaxCloud.
+	 * Check eligibility using the original metadata, before Data Import package
+	 * compression can relabel a previous Real Time package as v3.
+	 *
+	 * @param bool $allow_realtime_packages Preserve automatic capture after a mode switch.
+	 * @return bool
+	 */
+	public function is_data_import_capture_candidate( $allow_realtime_packages = false ) {
+		if (
+			'data_mover' !== sst_integration_mode()
+			|| ! $this->order instanceof WC_Order
+			|| 'shop_order' !== $this->order->get_type()
+			|| ! $this->order->get_id()
+			|| ! $this->order->has_status( array( 'processing', 'completed' ) )
+			|| 'pending' !== $this->get_taxcloud_status()
+			|| $this->order->get_refunds()
+		) {
+			return false;
+		}
+
+		return $allow_realtime_packages || ! $this->has_realtime_packages();
+	}
+
+	/** Inspect original package data before mode-dependent compression. */
+	private function has_realtime_packages() {
+		foreach ( (array) $this->get_meta( 'packages' ) as $package ) {
+			if ( ! empty( $package['cart_id'] ) || ! empty( $package['response'] )
+				|| 'v1' === ( $package['api_version'] ?? '' )
+				|| ( $package['request'] ?? null ) instanceof TaxCloud\Request\Lookup
+			) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * @return bool Whether this order can be uploaded under the current settings.
+	 */
+	public function can_capture_data_import_order() {
+		return $this->is_data_import_capture_candidate() && $this->is_integration_active();
+	}
+
+	/**
+	 * Capture the saved order on explicit request from the admin order panel.
+	 *
+	 * @return true|WP_Error
+	 */
+	public function capture_data_import_manually() {
+		return $this->capture_data_import( true );
+	}
+
+	/**
+	 * Serialize Data Import uploads across manual and automatic requests.
+	 *
+	 * @param bool $manual Whether to bypass the automatic capture setting.
+	 * @return true|WP_Error
+	 */
+	private function capture_data_import( $manual ) {
+		global $wpdb;
+
+		if ( ! $manual && 'no' === SST_Settings::get( 'capture_orders_in_taxcloud' ) ) {
+			return new WP_Error( 'sst_capture_unavailable', __( 'Automatic TaxCloud capture is turned off.', 'simple-sales-tax' ) );
+		}
+
+		$order_id  = $this->order->get_id();
+		$lock_name = 'sst_capture_' . md5( DB_NAME . ':' . $wpdb->prefix . ':' . $order_id );
+		if ( '1' !== (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock_name ) ) ) {
+			return new WP_Error( 'sst_capture_busy', __( 'TaxCloud capture could not start. Wait a moment and try again.', 'simple-sales-tax' ) );
+		}
+
+		try {
+			// Construct a fresh WC order to avoid an instance cached before the lock.
+			$this->order = new WC_Order( $order_id );
+			$this->order->read_meta_data( true );
+
+			if ( ! $this->is_data_import_capture_candidate( ! $manual ) ) {
+				return new WP_Error( 'sst_capture_unavailable', __( 'This order is no longer eligible for Data Import capture.', 'simple-sales-tax' ) );
+			}
+			if ( ! $this->is_integration_active() ) {
+				return new WP_Error( 'sst_capture_unavailable', __( 'Enable the TaxCloud integration and configure its API credentials to capture this order.', 'simple-sales-tax' ) );
+			}
+			if ( ! apply_filters( 'sst_should_capture_order', true, $this->order, $this ) ) {
+				return new WP_Error( 'sst_capture_unavailable', __( 'TaxCloud capture was skipped by a store customization.', 'simple-sales-tax' ) );
+			}
+
+			return $this->upload_data_import_order();
+		} catch ( Exception $ex ) {
+			return new WP_Error( 'sst_capture_failed', __( 'TaxCloud capture could not finish. Check the order and try again.', 'simple-sales-tax' ) );
+		} finally {
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+		}
+	}
+
+	/**
+	 * Prepare missing packages from persisted order data without recalculating
+	 * WooCommerce taxes or calling the Cart API.
+	 *
+	 * @return array
+	 */
+	private function build_data_import_packages() {
+		$packages = array();
+		foreach ( $this->create_packages() as $package ) {
+			if ( ! $this->is_origin_valid( $package ) || ! $this->is_destination_valid( $package ) ) {
+				return array();
+			}
+			$package['request'] = $this->get_lookup_for_package( $package );
+			$packages[] = $this->compress_package_data( $package );
+		}
+		return $packages;
+	}
+
+	/**
+	 * Detect changes to order data that feeds the upload. Ignore notes and
+	 * metadata written by capture itself.
+	 */
+	private function data_import_order_fingerprint() {
+		$data = array_intersect_key(
+			$this->order->get_data(),
+			array_flip( array( 'customer_id', 'billing', 'shipping', 'currency', 'date_created', 'date_completed', 'total', 'total_tax' ) )
+		);
+		$certificate_id = $this->get_certificate_id();
+		if ( $certificate_id ) {
+			$data['certificate_id'] = SST_SINGLE_PURCHASE_CERT_ID === $certificate_id
+				? $this->get_single_purchase_certificate()
+				: $certificate_id;
+		}
+		foreach ( $this->order->get_items( array( 'line_item', 'shipping', 'fee' ) ) as $item ) {
+			$item_data = $item->get_data();
+			unset( $item_data['meta_data'] );
+			$data['items'][ $item->get_id() ] = $item_data;
+		}
+		return hash( 'sha256', wp_json_encode( $data ) );
+	}
+
+	/**
+	 * Apply the saved WooCommerce taxes to the capture packages. The checkout
+	 * package may have been built before the store's tax provider ran.
+	 *
+	 * @param array           $packages Data Import packages.
+	 * @param WC_Order_Item[] $items    Saved order items keyed by ID.
+	 * @return array|WP_Error Packages with refreshed tax, or an ambiguous match.
+	 */
+	private function refresh_data_import_tax( $packages, $items ) {
+		$invalid         = new WP_Error( 'sst_capture_tax', __( 'TaxCloud could not match the saved order taxes to its upload lines. Review the order items and shipping taxes before capturing.', 'simple-sales-tax' ) );
+		$amounts         = array();
+		$shipping        = array();
+		$references      = array();
+		$linked_products = $this->get_captured_line_ids( $packages );
+		foreach ( $items as $id => $item ) {
+			$amounts[ $id ] = (float) $item->get_total_tax();
+			$type           = $item->get_type();
+			if ( 'shipping' === $type ) {
+				$shipping[ $id ] = $amounts[ $id ];
+				$key = $item->get_meta( '_sst_shipping_package_key', true );
+			} elseif ( 'fee' === $type ) {
+				$key = $item->get_meta( '_sst_cart_fee_key', true );
+			} else {
+				continue;
+			}
+			if ( '' !== $key ) {
+				$references[ $type ][ $key ] = $id;
+			}
+		}
+
+		// Some providers save only the shipping summary on classic checkout.
+		$shipping_tax = (float) $this->order->get_shipping_tax();
+		if ( round( array_sum( $shipping ), 2 ) !== round( $shipping_tax, 2 ) ) {
+			if ( 1 === count( $shipping ) ) {
+				$amounts[ key( $shipping ) ] = $shipping_tax;
+			} elseif ( ! $shipping ) {
+				return $invalid;
+			} else {
+				foreach ( $shipping as $id => $amount ) {
+					if ( 0.0 === $amount && empty( $items[ $id ]->get_taxes()['total'] ) ) {
+						return $invalid;
+					}
+				}
+			}
+		}
+
+		$remaining = $items;
+		$matches   = array();
+		$unmatched = array();
+		foreach ( $packages as $key => $package ) {
+			foreach ( $package['cart_items'] ?? array() as $index => $line ) {
+				$type      = $line['type'] ?? '';
+				$reference = $line['cart_id'] ?? '';
+				$id        = 'line_item' === $type
+					? ( $linked_products[ $key ][ $index ] ?? null )
+					: ( $references[ $type ][ $reference ] ?? $reference );
+				if ( isset( $remaining[ $id ] ) && $type === $remaining[ $id ]->get_type() ) {
+					$matches[ $key ][ $index ] = $id;
+					unset( $remaining[ $id ] );
+				} else {
+					$unmatched[] = array( $key, $index );
+				}
+			}
+		}
+
+		// Older packages can lack a stable key. Use the line's identity and
+		// total where possible. An interchangeable match must have the same tax.
+		foreach ( $unmatched as list( $key, $index ) ) {
+			$line       = $packages[ $key ]['cart_items'][ $index ];
+			$type       = $line['type'] ?? '';
+			$method     = $packages[ $key ]['shipping_method'] ?? '';
+			$candidates = array_filter( $remaining, static function ( $item ) use ( $type ) {
+				return $type === $item->get_type();
+			} );
+			$identified = array_filter( $candidates, function ( $item ) use ( $type, $line, $method ) {
+				if ( 'line_item' === $type ) {
+					return (string) ( $item->get_variation_id() ?: $item->get_product_id() ) === (string) ( $line['itemId'] ?? '' );
+				}
+				if ( 'fee' === $type ) {
+					return sanitize_title( $item->get_name() ) === ( $line['itemId'] ?? '' );
+				}
+				return $this->process_method_id( $item->get_method_id() ) === $this->process_method_id( $method );
+			} );
+			if ( $identified || 'line_item' === $type ) {
+				$candidates = $identified;
+			}
+			$taxes = array_intersect_key( $amounts, $candidates );
+			if ( count( array_unique( $taxes ) ) > 1 ) {
+				$line_total = round( (float) $line['price'] * (float) $line['quantity'], 2 );
+				$candidates = array_filter( $candidates, static function ( $item ) use ( $line_total ) {
+					return $line_total === round( (float) $item->get_total(), 2 );
+				} );
+				$taxes = array_intersect_key( $amounts, $candidates );
+			}
+			if ( 1 !== count( array_unique( $taxes ) ) ) {
+				return $invalid;
+			}
+			$id = key( $taxes );
+			$matches[ $key ][ $index ] = $id;
+			unset( $remaining[ $id ] );
+		}
+
+		foreach ( $matches as $key => $lines ) {
+			foreach ( $lines as $index => $id ) {
+				$line        = &$packages[ $key ]['cart_items'][ $index ];
+				$tax         = $amounts[ $id ];
+				$taxable     = (float) $line['price'] * (float) $line['quantity'];
+				$line['tax'] = array(
+					'amount' => round( $tax, 2 ),
+					'rate'   => $taxable > 0 ? $tax / $taxable : 0.0,
+				);
+				unset( $line );
+			}
+		}
+		return $packages;
+	}
+
+	/**
+	 * Get the certificate for an imported package with no tax charged in WooCommerce.
+	 *
+	 * @param array $package Package with refreshed line taxes.
+	 * @return string Certificate ID, or an empty string.
+	 */
+	private function get_data_import_certificate_id( $package ) {
+		$customer_id = (int) $package['customer_id'];
+		if ( $customer_id !== (int) $this->order->get_customer_id() ) {
+			return '';
+		}
+
+		foreach ( $package['cart_items'] as $item ) {
+			if ( 0.0 !== (float) $item['tax']['amount'] ) {
+				return '';
+			}
+		}
+
+		$certificate_id = $this->get_certificate_id() ?: ( $package['certificate_id'] ?? '' );
+		// Data Import checkout has no certificate selector. Resolve a saved
+		// certificate for this customer and destination before uploading.
+		if ( '' === $certificate_id && $customer_id > 0 ) {
+			$certificate_id = SST_Certificates::get_default_certificate_id_for_state( $package['destination']['state'], $customer_id );
+		}
+		if ( SST_SINGLE_PURCHASE_CERT_ID === $certificate_id ) {
+			$certificate    = $this->get_single_purchase_certificate();
+			$certificate_id = $certificate ? $certificate->getCertificateID() : '';
+		}
+		if ( ! SST_Certificates::is_valid_certificate_id( $certificate_id ) ) {
+			return '';
+		}
+
+		$certificate = $certificate ?? new ExemptionCertificateBase( $certificate_id );
+		return SST_Certificates::certificate_covers_state( $certificate, $package['destination']['state'], $customer_id )
+			? $certificate_id
+			: '';
+	}
+
+	/**
+	 * Prepare and validate the entire upload before creating any remote orders.
+	 *
+	 * @return array|WP_Error
+	 */
+	private function prepare_data_import_upload( $api ) {
+		$invalid = new WP_Error( 'sst_capture_packages', __( 'The order has incomplete TaxCloud upload data. Check its products, shipping, and addresses.', 'simple-sales-tax' ) );
+		$packages = $this->has_realtime_packages() ? array() : $this->get_packages();
+		if ( ! $packages ) {
+			$packages = $this->build_data_import_packages();
+		}
+		if ( ! $packages ) {
+			return $invalid;
+		}
+
+		// Count product occurrences rather than comparing WooCommerce item IDs
+		// to cart keys. Check shipping and fees too, so a dropped package fails.
+		$items = $this->order->get_items( array( 'line_item', 'shipping', 'fee' ) );
+		$expected = array();
+		foreach ( $items as $item ) {
+			$type = $item->get_type();
+			if ( 'line_item' === $type && ! $item->get_product() ) {
+				return $invalid;
+			}
+			$key = 'line_item' === $type ? $type . ':' . ( $item->get_variation_id() ?: $item->get_product_id() ) : $type;
+			$expected[ $key ] = ( $expected[ $key ] ?? 0 ) + 1;
+		}
+
+		$packages = $this->refresh_data_import_tax( $packages, $items );
+		if ( is_wp_error( $packages ) ) {
+			return $packages;
+		}
+
+		$actual   = array();
+		$payloads = array();
+		$now      = time();
+		$created  = $this->order->get_date_created();
+		$complete = $this->order->get_date_completed();
+		foreach ( $packages as $key => &$package ) {
+			foreach ( array( 'origin', 'destination' ) as $address ) {
+				if ( empty( $package[ $address ]['line1'] ) || empty( $package[ $address ]['city'] )
+					|| empty( $package[ $address ]['state'] ) || empty( $package[ $address ]['zip'] )
+				) {
+					return $invalid;
+				}
+			}
+
+			$id = (string) $this->get_package_order_id( $key, $package );
+			if ( '' === $id || strlen( $id ) > 50 || isset( $payloads[ $id ] ) || empty( $package['cart_items'] ) ) {
+				return $invalid;
+			}
+			foreach ( $package['cart_items'] as $item ) {
+				$type = $item['type'] ?? '';
+				$line_key = 'line_item' === $type ? $type . ':' . ( $item['itemId'] ?? '' ) : $type;
+				$actual[ $line_key ] = ( $actual[ $line_key ] ?? 0 ) + 1;
+			}
+			$package['order_id'] = $id;
+			$payloads[ $id ] = array(
+				'orderId'           => $id,
+				'customerId'        => 'customer-' . $package['customer_id'],
+				'currencyCode'      => $this->order->get_currency(),
+				'transactionDate'   => gmdate( 'c', $created ? $created->getTimestamp() : $now ),
+				'completedDate'     => gmdate( 'c', $complete ? $complete->getTimestamp() : $now ),
+				'origin'            => $package['origin'],
+				'destination'       => $package['destination'],
+				'deliveredBySeller' => ! empty( $package['delivered_by_seller'] ),
+				'lineItems'         => $package['cart_items'],
+			);
+			$certificate_id = $this->get_data_import_certificate_id( $package );
+			if ( $certificate_id ) {
+				$payloads[ $id ]['exemption'] = array( 'exemptionId' => $certificate_id, 'isExempt' => true );
+			}
+			if ( is_wp_error( $api->prepare_item_for_request( $payloads[ $id ] ) ) ) {
+				return $invalid;
+			}
+		}
+		if ( $expected != $actual ) {
+			return $invalid;
+		}
+
+		return array( 'packages' => $packages, 'payloads' => $payloads, 'confirmed' => array() );
+	}
+
+	/**
+	 * Resume the same upload after a rejection, outage, or lost POST response.
+	 *
+	 * @return true|WP_Error
+	 */
+	private function upload_data_import_order() {
+		$api         = new TaxCloud_V3\Orders();
+		$connection  = (string) SST_Settings::get( 'tc_key' );
+		$identity    = hash( 'sha256', $connection );
+		$fingerprint = $this->data_import_order_fingerprint();
+		$saved       = $this->get_meta( 'data_import_upload' );
+		$upload      = json_decode( $saved, true );
+
+		if ( '' !== $saved ) {
+			if ( ! is_array( $upload['packages'] ?? null ) || empty( $upload['payloads'] ) || ! is_array( $upload['confirmed'] ?? null )
+				|| $identity !== ( $upload['connection'] ?? null ) ) {
+				return new WP_Error( 'sst_capture_changed', __( 'The order or TaxCloud connection changed during capture. Review the original upload in TaxCloud before continuing.', 'simple-sales-tax' ) );
+			}
+			if ( $fingerprint !== ( $upload['fingerprint'] ?? null ) ) {
+				$result = $this->reset_missing_data_import_upload( $api, $upload );
+				if ( is_wp_error( $result ) ) {
+					return $result;
+				}
+				$saved = '';
+			}
+		}
+		if ( '' === $saved ) {
+			$upload = $this->prepare_data_import_upload( $api );
+			if ( is_wp_error( $upload ) ) {
+				return $upload;
+			}
+			$upload['connection']  = $identity;
+			$upload['fingerprint'] = $fingerprint;
+		}
+
+		foreach ( $upload['payloads'] as $id => $payload ) {
+			if ( isset( $upload['confirmed'][ $id ] ) ) {
+				continue;
+			}
+			$remote = SST_TaxCloud_Transport::for_order( $this->order->get_id(), static fn() => $api->get_order( (string) $id ) );
+			if ( is_wp_error( $remote ) ) {
+				$data = $remote->get_error_data();
+				if ( 404 !== (int) ( $data['status'] ?? 0 ) ) {
+					return new WP_Error( 'sst_capture_lookup', __( 'TaxCloud could not verify whether this order already exists. Try again.', 'simple-sales-tax' ) );
+				}
+
+				if ( '' === $saved ) {
+					// Persist the exact request before the first POST. A failed
+					// response can mean the remote order was already created.
+					$saved = wp_json_encode( $upload );
+					if ( false === $saved ) {
+						return new WP_Error( 'sst_capture_packages', __( 'The order upload could not be saved. Check the order and try again.', 'simple-sales-tax' ) );
+					}
+					$this->update_meta( 'data_import_upload', $saved );
+					$this->order->save_meta_data();
+				}
+
+				$remote = SST_TaxCloud_Transport::for_order( $this->order->get_id(), static fn() => $api->create_order( $payload ) );
+				if ( is_wp_error( $remote ) ) {
+					$data = $remote->get_error_data();
+					SST_Logger::order_log( 'TaxCloud Data Import upload failed.', $this->order->get_id(), array( 'status' => (int) ( $data['status'] ?? 0 ) ) );
+					return new WP_Error( 'sst_capture_failed', __( 'TaxCloud did not confirm capture. Check the order and try again.', 'simple-sales-tax' ) );
+				}
+			}
+
+			if ( ! $this->matches_data_import_upload( $remote, $payload, $connection ) ) {
+				SST_Logger::order_log(
+					'TaxCloud Data Import response did not match the upload.',
+					$this->order->get_id(),
+					array(
+						'order_id'           => $id,
+						'expected_exemption' => $payload['exemption'] ?? null,
+						'returned_exemption' => $remote['exemption'] ?? null,
+						'expected_tax'       => array_column( $payload['lineItems'], 'tax' ),
+						'returned_tax'       => is_array( $remote['lineItems'] ?? null ) ? array_column( $remote['lineItems'], 'tax' ) : array(),
+					)
+				);
+				return new WP_Error( 'sst_capture_mismatch', __( 'TaxCloud returned an order that could not be matched to this upload. The order already exists in TaxCloud. Review its certificate and tax amounts with TaxCloud support. If a correction is needed, have support void the TaxCloud order before retrying capture.', 'simple-sales-tax' ) );
+			}
+			$upload['confirmed'][ $id ] = true;
+			$saved = wp_json_encode( $upload );
+			$this->update_meta( 'data_import_upload', $saved );
+			$this->order->save_meta_data();
+		}
+
+		$this->set_packages( $upload['packages'] );
+		$this->update_meta( 'status', 'captured' );
+		$this->order->save_meta_data();
+
+		// Keep the recovery data until the final status and refund packages
+		// have been persisted. A crash during this step can then be retried.
+		$this->order->delete_meta_data( self::$prefix . 'data_import_upload' );
+		$this->order->save_meta_data();
+		return true;
+	}
+
+	/**
+	 * Rebuild corrected orders only after every original remote ID is missing.
+	 * A rejection body alone cannot prove that a failed POST created nothing.
+	 *
+	 * @return true|WP_Error
+	 */
+	private function reset_missing_data_import_upload( $api, $upload ) {
+		$changed = new WP_Error( 'sst_capture_changed', __( 'The order changed after an upload reached TaxCloud. Review the original upload in TaxCloud before continuing.', 'simple-sales-tax' ) );
+		if ( $upload['confirmed'] ) {
+			return $changed;
+		}
+		foreach ( array_keys( $upload['payloads'] ) as $id ) {
+			$remote = SST_TaxCloud_Transport::for_order( $this->order->get_id(), static fn() => $api->get_order( (string) $id ) );
+			if ( ! is_wp_error( $remote ) ) {
+				return $changed;
+			}
+			$data = $remote->get_error_data();
+			if ( 404 !== (int) ( $data['status'] ?? 0 ) ) {
+				return new WP_Error( 'sst_capture_lookup', __( 'TaxCloud could not verify whether this order already exists. Try again.', 'simple-sales-tax' ) );
+			}
+		}
+
+		// Old checkout packages may contain the rejected address or item values.
+		// Clear them too so preparation uses the corrected persisted WC order.
+		$this->set_packages( array() );
+		$this->order->delete_meta_data( self::$prefix . 'data_import_upload' );
+		$this->order->save_meta_data();
+		return true;
+	}
+
+	/**
+	 * Check the remote identity and line quantities. TaxCloud may recalculate tax.
+	 */
+	private function matches_data_import_upload( $remote, $payload, $connection ) {
+		if ( ( $remote['connectionId'] ?? null ) !== $connection
+			|| ( $remote['orderId'] ?? null ) !== $payload['orderId']
+			|| ( $remote['customerId'] ?? null ) !== $payload['customerId']
+			|| ( $remote['currency']['currencyCode'] ?? null ) !== $payload['currencyCode']
+			|| ! is_array( $remote['lineItems'] ?? null )
+		) {
+			return false;
+		}
+
+		if ( isset( $payload['exemption']['exemptionId'] ) ) {
+			$certificate_id = $remote['exemption']['exemptionId'] ?? null;
+			if ( ! is_string( $certificate_id )
+				|| 0 !== strcasecmp( $certificate_id, $payload['exemption']['exemptionId'] )
+				|| false === ( $remote['exemption']['isExempt'] ?? null ) ) {
+				return false;
+			}
+			foreach ( $remote['lineItems'] as $item ) {
+				if ( 0.0 !== (float) ( $item['tax']['amount'] ?? 0 ) ) {
+					return false;
+				}
+			}
+		}
+
+		$lines = static function ( $items ) {
+			$result = array();
+			foreach ( $items as $item ) {
+				if ( ! isset( $item['index'], $item['itemId'], $item['quantity'] ) || ! is_numeric( $item['quantity'] ) ) {
+					return null;
+				}
+				$result[] = array( (int) $item['index'], (string) $item['itemId'], (float) $item['quantity'] );
+			}
+			sort( $result );
+			return $result;
+		};
+
+		return $lines( $remote['lineItems'] ) === $lines( $payload['lineItems'] );
+	}
+
+	/**
+	 * Capture order in TaxCloud using V3 Carts/Orders API.
 	 *
 	 * @param array    $packages Packages.
 	 * @param WC_Order $order    Order.
 	 *
 	 * @return bool True on success, false on failure.
-	 * @since 8.4.1
+	 * @since 8.4.7
 	 */
-	protected function create_order_in_taxcloud( $packages, $order ) {
-		// No packages found.
-		if ( empty( $packages ) ) {
-			return;
-		}
+	protected function capture_order_v3( $packages, $order ) {
+		$carts_api = new TaxCloud_V3\Carts();
+		$completed_date = $order->get_date_completed();
+		$completed_date = $completed_date ? gmdate( 'c', $completed_date->getTimestamp() ) : gmdate( 'c' );
 
-		// Order object.
-		$txc_order = new TaxCloud_V3\Orders();
-
-		// Send order for all packages.
 		foreach ( $packages as $key => $package ) {
-			$now      = gmdate( 'c' );
 			$order_id = $this->get_package_order_id( $key, $package );
+			$cart_id  = isset( $package['cart_id'] ) ? $package['cart_id'] : $order_id;
 
-			// Create order in TaxCloud.
-			$payload = [
-				'completedDate' => $now,
-				'customerId' => 'customer-' . $package['customer_id'],
-				'destination' => $package['destination'],
-				'lineItems' => $package['cart_items'],
-				'orderId' => $order_id,
-				'origin' => $package['origin'],
-				'transactionDate' => $now,
-				'currencyCode' => $order->get_currency(),
-			];
+			$response = SST_TaxCloud_Transport::for_order(
+				$order->get_id(),
+				static fn() => $carts_api->create_order( $cart_id, $order_id, true, array( 'completedDate' => $completed_date ) )
+			);
 
-			SST_Logger::order_log( __( 'Sending Create Order request to TaxCloud v3.', 'simple-sales-tax' ), $order->get_id(), wp_json_encode( $payload ) );
-
-			$order_response = $txc_order->create_order($payload);
-
-			// Check error.
-			if( !is_wp_error( $order_response ) ) {
-				// Update order meta
-				$this->update_meta( 'status', 'captured' );
-
-				// Logging
-				SST_Logger::order_log( __( 'Order status updated to captured.', 'simple-sales-tax' ), $order->get_id() );
-
-				$order->save();
-			} else {
-				// Logging
-				SST_Logger::order_log( __( 'Failed to create order in TaxCloud.', 'simple-sales-tax' ), $order->get_id(), $order_response->get_error_message() );
+			if ( is_wp_error( $response ) ) {
+				SST_Logger::order_log( __( 'Failed to create order from cart in TaxCloud.', 'simple-sales-tax' ), $order->get_id(), $response->get_error_message() );
+				$this->handle_error(
+					sprintf(
+						/* translators: 1 - WooCommerce order ID, 2 - Error message from TaxCloud */
+						__( 'Failed to capture order %1$d in TaxCloud: %2$s', 'simple-sales-tax' ),
+						$order->get_id(),
+						$response->get_error_message()
+					)
+				);
 				return false;
 			}
 		}
+
+		// Update TaxCloud Order Status
+		$this->update_meta( 'status', 'captured' );
+		SST_Logger::order_log( __( 'Order status updated to captured (V3).', 'simple-sales-tax' ), $order->get_id() );
+		$order->save();
+
+		return true;
 	}
 
 }
