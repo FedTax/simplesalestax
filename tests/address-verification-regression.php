@@ -183,7 +183,14 @@ namespace {
 			if ( 'mismatch' === $mode ) { same( 'city_zip_mismatch', $failure['reason'], "$version mismatch reason" ); }
 			if ( 'no-delivery-point' === $mode ) { same( 'address_not_found', $failure['reason'], 'Live V1 error 97 is an address-not-found rejection' ); }
 			SST_Addresses::verify_address( $input, $retry );
-			same( $rejected ? 1 : ( 'auth' === $mode && 'v3' === $version ? 0 : 2 ), $calls - $before, "$version $mode retry/cache policy" );
+			// The V3 fixture exercises the HTTP wrapper, while V1 stubs the SDK above it.
+			$expected_calls = $rejected ? 1 : 2;
+			if ( 'v3' === $version && 'auth' === $mode ) {
+				$expected_calls = 0;
+			} elseif ( 'v3' === $version && 'timeout' === $mode ) {
+				$expected_calls = 4; // Two independent verifications, one retry each.
+			}
+			same( $expected_calls, $calls - $before, "$version $mode retry/cache policy" );
 			same( $rejected, ! empty( $transients['sst_verified_addresses'] ), "$version $mode only rejections cached" );
 			$wc->session->set( 'sst_address_verification', array() ); $checkout->record( $failure );
 			foreach ( array( 'no', 'yes' ) as $required ) {

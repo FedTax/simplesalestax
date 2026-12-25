@@ -228,7 +228,12 @@ function sst_unslash( $value ) {
  * @since 5.0
  */
 function TaxCloud() {
-	return new TaxCloud\Client();
+	static $client;
+	if ( null === $client ) {
+		require_once __DIR__ . '/class-sst-taxcloud-client.php';
+		$client = new SST_TaxCloud_Client();
+	}
+	return $client;
 }
 
 /**

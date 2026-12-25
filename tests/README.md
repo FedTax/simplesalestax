@@ -3,6 +3,25 @@
 Run commands from the repository root with the seeded Docker WordPress site
 running at `http://localhost:8080`.
 
+## TaxCloud transport (DEV-8214)
+
+Run `php tests/taxcloud-transport-regression.php` with the Composer dependencies and
+PHP cURL installed. It also runs in `npm run test:regression`. The test simulates
+transport failures below the V1 SDK and at the WordPress HTTP boundary for V3.
+It checks retry eligibility, request bodies, the time budget, order log isolation,
+credential redaction and successful Lookup and AuthorizedWithCapture responses.
+
+For a local WooCommerce failure check, enable request logging and debug-level
+WooCommerce logs in a disposable environment. Use dummy credentials and point
+the test clients at a reserved test address such as `192.0.2.1`. Set
+`PHP_TAXCLOUD_CONNECT_TIMEOUT=1` and `PHP_TAXCLOUD_REQUEST_TIMEOUT=5` in the
+test process. Inspect the `wootax` logs for the operation, attempt, errno, DNS,
+TCP, TLS, pretransfer, first-byte and total timings, HTTP status and primary IP.
+On a connection timeout, expect `retrying` then `fail-after-retry` for lookup
+and only `not-retried` for capture/refund. Confirm no URL, credentials or payload
+in the transport entries. The defaults are 5 seconds to connect and 30 seconds
+total per request including backoff and any retry.
+
 ## Marketplace virtual item tax regression (DEV-10624)
 
 Run `php tests/marketplace-cart-regression.php` for Dokan, WCFM, WCMp and WC

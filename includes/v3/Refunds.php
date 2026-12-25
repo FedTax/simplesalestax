@@ -66,10 +66,9 @@ class Refunds extends RequestBase {
 			return $token;
 		}
 
-		$response = wp_remote_post( $this->get_api_url( $order_id ), array(
+		$response = HttpClient::request( __FUNCTION__, 'POST', $this->get_api_url( $order_id ), array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => wp_json_encode( $refund ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_refunds_error', 'Failed to refund order: ' );

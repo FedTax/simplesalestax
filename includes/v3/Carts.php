@@ -77,10 +77,9 @@ class Carts extends RequestBase {
 			return $token;
 		}
 
-		$response = \wp_remote_post( $this->get_api_url(), array(
+		$response = HttpClient::request( __FUNCTION__, 'POST', $this->get_api_url(), array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => \wp_json_encode( $payload ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_carts_error', 'Failed to calculate tax: ' );
@@ -125,10 +124,9 @@ class Carts extends RequestBase {
 			$payload['kind'] = $args['kind'];
 		}
 
-		$response = \wp_remote_post( $this->get_order_api_url(), array(
+		$response = HttpClient::request( __FUNCTION__, 'POST', $this->get_order_api_url(), array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => \wp_json_encode( $payload ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_carts_error', 'Failed to create order from cart: ' );
@@ -152,9 +150,8 @@ class Carts extends RequestBase {
 			return $token;
 		}
 
-		$response = \wp_remote_get( $this->get_api_url( $cart_id ), array(
+		$response = HttpClient::request( __FUNCTION__, 'GET', $this->get_api_url( $cart_id ), array(
 			'headers' => $this->get_request_headers( $token ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_carts_error', 'Failed to retrieve cart: ' );

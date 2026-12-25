@@ -7,6 +7,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 use \TaxCloud\ExemptionCertificate;
 use \TaxCloud\ExemptionCertificateBase;
 
+require_once __DIR__ . '/class-sst-taxcloud-transport.php';
+
 /**
  * Order.
  *
@@ -1213,7 +1215,7 @@ class SST_Order extends SST_Abstract_Cart {
 				// Logging
 				SST_Logger::order_log( __( 'Sending AuthorizedWithCapture request.', 'simple-sales-tax' ), $order->get_id(), wp_json_encode( $request ) );
 
-				TaxCloud()->AuthorizedWithCapture( $request );
+				SST_TaxCloud_Transport::for_order( $order->get_id(), static fn() => TaxCloud()->AuthorizedWithCapture( $request ) );
 
 				// Logging
 				SST_Logger::order_log( __( 'AuthorizedWithCapture request successfully sent.', 'simple-sales-tax' ), $order->get_id(), $request );
@@ -1468,7 +1470,7 @@ class SST_Order extends SST_Abstract_Cart {
 						$refund_args['idempotencyKey'] = 'woocommerce-refund-' . $refund_id;
 					}
 
-					$response = $txc_refund->refund_order( $order_id, $refund_args );
+					$response = SST_TaxCloud_Transport::for_order( $order->get_id(), static fn() => $txc_refund->refund_order( $order_id, $refund_args ) );
 
 					if ( is_wp_error( $response ) ) {
 						/* translators: %s: TaxCloud package order ID. */
@@ -1499,7 +1501,7 @@ class SST_Order extends SST_Abstract_Cart {
 						// Logging
 						SST_Logger::order_log( __( 'Refund request sent.', 'simple-sales-tax' ), $order->get_id(), $request );
 
-						TaxCloud()->Returned( $request );
+						SST_TaxCloud_Transport::for_order( $order->get_id(), static fn() => TaxCloud()->Returned( $request ) );
 					} catch ( Exception $ex ) {
 						// Logging
 						SST_Logger::order_log( __( 'Refund request failed.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
@@ -2178,7 +2180,7 @@ class SST_Order extends SST_Abstract_Cart {
 			if ( isset( $upload['confirmed'][ $id ] ) ) {
 				continue;
 			}
-			$remote = $api->get_order( (string) $id );
+			$remote = SST_TaxCloud_Transport::for_order( $this->order->get_id(), static fn() => $api->get_order( (string) $id ) );
 			if ( is_wp_error( $remote ) ) {
 				$data = $remote->get_error_data();
 				if ( 404 !== (int) ( $data['status'] ?? 0 ) ) {
@@ -2196,7 +2198,7 @@ class SST_Order extends SST_Abstract_Cart {
 					$this->order->save_meta_data();
 				}
 
-				$remote = $api->create_order( $payload );
+				$remote = SST_TaxCloud_Transport::for_order( $this->order->get_id(), static fn() => $api->create_order( $payload ) );
 				if ( is_wp_error( $remote ) ) {
 					$data = $remote->get_error_data();
 					SST_Logger::order_log( 'TaxCloud Data Import upload failed.', $this->order->get_id(), array( 'status' => (int) ( $data['status'] ?? 0 ) ) );
@@ -2247,7 +2249,7 @@ class SST_Order extends SST_Abstract_Cart {
 			return $changed;
 		}
 		foreach ( array_keys( $upload['payloads'] ) as $id ) {
-			$remote = $api->get_order( (string) $id );
+			$remote = SST_TaxCloud_Transport::for_order( $this->order->get_id(), static fn() => $api->get_order( (string) $id ) );
 			if ( ! is_wp_error( $remote ) ) {
 				return $changed;
 			}
@@ -2325,11 +2327,9 @@ class SST_Order extends SST_Abstract_Cart {
 			$order_id = $this->get_package_order_id( $key, $package );
 			$cart_id  = isset( $package['cart_id'] ) ? $package['cart_id'] : $order_id;
 
-			$response = $carts_api->create_order(
-				$cart_id,
-				$order_id,
-				true,
-				array( 'completedDate' => $completed_date )
+			$response = SST_TaxCloud_Transport::for_order(
+				$order->get_id(),
+				static fn() => $carts_api->create_order( $cart_id, $order_id, true, array( 'completedDate' => $completed_date ) )
 			);
 
 			if ( is_wp_error( $response ) ) {
