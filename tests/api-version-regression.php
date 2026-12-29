@@ -4,11 +4,11 @@
 namespace TaxCloud {
 	// Replace only the legacy network client; requests and plugin routing are real.
 	class Client {
-		// Keep the SDK's location decoder in the test. Only substitute the HTTP response.
+		// Substitute the SDK's HTTP response for location requests.
 		protected function post( string $endpoint, \JsonSerializable $payload ) {
 			\Routing_Http::$v1[] = array( $endpoint, $payload );
 			if ( \Routing_Http::$fail ) {
-				throw new Exceptions\RequestException( 'Location service unavailable.' );
+				throw new Exceptions\RequestException( 'cURL error 28: Operation timed out (fixture-secret)' );
 			}
 			return \Routing_Http::$location_body ?? json_encode( array( 'ResponseType' => 3, 'Locations' => \Routing_Http::$locations ) );
 		}
@@ -230,14 +230,16 @@ namespace {
 	}
 	class SST_Logger {
 		public static function add() {}
-		public static function error( $message ) { Routing_Http::$logs[] = $message; }
+		public static function error( $message, $context = array() ) { Routing_Http::$logs[] = array( $message, $context ); }
 		public static function debug() {}
 		public static function order_log( $message, $order_id, $context = array() ) { Routing_Http::$logs[] = $context; }
 	}
 	class WC_Integration { public $id; }
 	class WC_Admin_Settings {
 		public static $errors = array();
+		public static $messages = array();
 		public static function add_error( $message ) { self::$errors[] = $message; }
+		public static function add_message( $message ) { self::$messages[] = $message; }
 	}
 	class SST_Rate_Limit {
 		public static $count = 0;
@@ -486,6 +488,7 @@ namespace {
 	};
 	$save_origins = function ( $fields = array() ) use ( $integration ) {
 		WC_Admin_Settings::$errors = array();
+		WC_Admin_Settings::$messages = array();
 		Routing_Http::$saving = true;
 		$pending = array_merge( Routing_Http::$options, $fields );
 		Routing_Http::$options = $integration->filter_origin_addresses( $pending );
@@ -557,6 +560,90 @@ namespace {
 		$save_origins();
 		expect_same( array(), SST_Addresses::get_origin_addresses(), 'A successful empty list clears removed locations' );
 	}
+
+	$no_street = array_replace( $added->jsonSerialize(), array( 'LocationID' => 33, 'Name' => 'Madison warehouse', 'Address1' => '' ) );
+	$no_city   = array_replace( $added->jsonSerialize(), array( 'LocationID' => 44, 'City' => '' ) );
+	foreach ( array( 'v1', 'v3' ) as $version ) {
+		Routing_Http::reset( $version );
+		Routing_Http::$options = array( 'api_version' => $version, 'address_mismatch' => false, 'addresses' => array() );
+		Routing_Http::$locations = array( $no_street, $first, $no_city );
+		$save_origins( array( 'tc_id' => 'new-login', 'tc_key' => 'new-key', 'log_requests' => 'no' ) );
+		expect_same( 'new-login', SST_Settings::get( 'tc_id' ), "$version saves new credentials with an incomplete location" );
+		expect_same( 'new-key', SST_Settings::get( 'tc_key' ), "$version saves the submitted key" );
+		expect_same( 'no', SST_Settings::get( 'log_requests' ), "$version saves unrelated settings" );
+		$expected_ids = 'v1' === $version ? array( 33, 11 ) : array( 11 );
+		expect_same( $expected_ids, array_keys( SST_Addresses::get_origin_addresses() ), "$version offers every usable location" );
+		expect_same( $expected_ids, array_keys( SST_Addresses::get_origin_addresses( true ) ), "$version forced refresh follows the address requirements" );
+		expect_same( array(), WC_Admin_Settings::$errors, "$version partial refresh succeeds" );
+		$notice = implode( ' ', WC_Admin_Settings::$messages );
+		expect_same( true, false !== strpos( $notice, '#44' ), "$version identifies the location missing a city" );
+		expect_same( 'v3' === $version, false !== strpos( $notice, 'Madison warehouse' ), 'Only V3 skips the location missing a street' );
+	}
+
+	Routing_Http::reset( 'v1' );
+	SST_Settings::set( 'address_mismatch', false );
+	SST_Settings::set( 'addresses', array() );
+	Routing_Http::$locations = array( $no_street );
+	$save_origins( array( 'default_origin_addresses' => array( '33' ) ) );
+	expect_same( 33, SST_Addresses::get_default_address()->getID(), 'V1 keeps a blank-street location as the only default' );
+	Routing_Http::$locations[] = $first;
+	$save_origins( array( 'api_version' => 'v3' ) );
+	expect_same( array( 11 ), array_keys( SST_Addresses::get_origin_addresses() ), 'A version change checks locations against the submitted API version' );
+	expect_same( null, SST_Addresses::get_default_address(), 'Switching to V3 drops the incomplete default' );
+	expect_same( true, false !== strpos( WC_Admin_Settings::$errors[0], 'Madison warehouse' ), 'The reselect notice identifies the skipped default' );
+
+	Routing_Http::reset( 'v3' );
+	Routing_Http::$options = array( 'api_version' => 'v3', 'address_mismatch' => false, 'addresses' => array() );
+	Routing_Http::$locations = array( $no_street, $no_city );
+	$save_origins( array( 'tc_id' => 'new-login', 'tc_key' => 'new-key' ) );
+	expect_same( 'new-login', SST_Settings::get( 'tc_id' ), 'V3 saves verified credentials even when all origins need updates' );
+	expect_same( array(), SST_Addresses::get_origin_addresses(), 'V3 offers no incompatible origins' );
+	expect_same( 1, count( WC_Admin_Settings::$messages ), 'V3 tells the merchant how to fix the incomplete origins' );
+
+	Routing_Http::reset( 'v3' );
+	SST_Settings::set( 'address_mismatch', false );
+	SST_Settings::set( 'addresses', array() );
+	Routing_Http::$locations = array( $first );
+	$save_origins( array( 'default_origin_addresses' => array( '11' ) ) );
+	$saved = Routing_Http::$options;
+	$attempt = array( 'tc_id' => 'next-login', 'tc_key' => 'next-key' );
+	$origin_failures = array(
+		'sst_origin_timeout' => array( null, 'did not respond in time' ),
+		'sst_origin_auth' => array(
+			'{"ResponseType":0,"Messages":[{"Message":"Invalid apiLoginID and/or apiKey (fixture-secret)"}]}',
+			'Check your credentials',
+		),
+		'sst_origin_merchant_disabled' => array(
+			'{"ResponseType":0,"Messages":[{"Message":"The Merchant for this APILoginID has been disabled (fixture-secret)"}]}',
+			'account for these credentials is disabled',
+		),
+		'sst_origin_address' => array(
+			'{"ResponseType":3,"Locations":[{"LocationID":55,"Address1":"fixture-secret","City":"Raleigh","State":"NC","Zip5":"invalid"}]}',
+			'a malformed shipping origin address',
+		),
+		'sst_origin_rejected' => array(
+			'{"ResponseType":0,"Messages":[{"Message":"Location service unavailable (fixture-secret)"}]}',
+			'could not return shipping origins',
+		),
+	);
+	foreach ( $origin_failures as $reason => list( $body, $message ) ) {
+		Routing_Http::$fail = null === $body;
+		Routing_Http::$location_body = $body;
+		$save_origins( $attempt );
+		expect_same( $saved, Routing_Http::$options, "$reason keeps saved credentials and their cached origins together" );
+		$error = implode( ' ', WC_Admin_Settings::$errors );
+		expect_same( true, false !== strpos( $error, $message ), "$reason gives a specific settings message" );
+		expect_same( 'sst_origin_auth' === $reason, false !== strpos( $error, 'Check your credentials' ), 'Only an explicit credential rejection blames the credentials' );
+		expect_same( true, false !== strpos( $error, 'Settings were not saved' ), 'The merchant knows the attempted change must be saved again' );
+		expect_same( array( 'GetLocations failed.', array( 'reason' => $reason ) ), end( Routing_Http::$logs ), "$reason yields a safe support diagnostic" );
+		expect_same( false, strpos( $error, 'fixture-secret' ), "$reason keeps raw API details out of the notice" );
+	}
+	Routing_Http::$fail = false;
+	Routing_Http::$location_body = null;
+	Routing_Http::$locations = array( $added );
+	$save_origins( $attempt );
+	expect_same( 'next-login', SST_Settings::get( 'tc_id' ), 'A successful retry saves changed credentials' );
+	expect_same( array( 22 ), array_keys( SST_Addresses::get_origin_addresses() ), 'A successful retry caches origins from the new account' );
 
 	Routing_Http::reset( 'v3' );
 	Routing_Http::$locations = array( $first );

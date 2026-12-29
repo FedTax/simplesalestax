@@ -457,11 +457,13 @@ class SST_Integration extends WC_Integration {
 			return $settings;
 		}
 
-		$addresses  = SST_Addresses::fetch_origin_addresses( $login, $key );
-		$same_login = $login === SST_Settings::get( 'tc_id' );
+		$api_version = apply_filters( 'sst_get_option', $settings['api_version'] ?? 'v1', 'api_version' );
+		$skipped     = array();
+		$addresses   = SST_Addresses::fetch_origin_addresses( $login, $key, $api_version, $skipped );
+		$same_login  = $login === SST_Settings::get( 'tc_id' );
 		if ( is_wp_error( $addresses ) ) {
 			if ( ! $same_login || $key !== SST_Settings::get( 'tc_key' ) ) {
-				WC_Admin_Settings::add_error( __( 'Could not refresh origins with the new credentials. Settings were not saved. Check your credentials and try again.', 'simple-sales-tax' ) );
+				WC_Admin_Settings::add_error( $addresses->get_error_message() . ' ' . __( 'Settings were not saved.', 'simple-sales-tax' ) );
 				return get_option( 'woocommerce_wootax_settings', array() );
 			}
 			WC_Admin_Settings::add_error( $addresses->get_error_message() );
@@ -473,8 +475,19 @@ class SST_Integration extends WC_Integration {
 
 		$selected = (array) ( $settings['default_origin_addresses'] ?? array() );
 		$defaults = $same_login ? array_values( array_intersect( $selected, array_keys( $addresses ) ) ) : array();
+		$notice   = '';
+		if ( $skipped ) {
+			$notice = sprintf(
+				/* translators: %s: Comma-separated names or IDs of TaxCloud locations. */
+				__( 'Some TaxCloud locations were skipped because the selected API requires more address information: %s. Add the missing street address or city in TaxCloud and save again.', 'simple-sales-tax' ),
+				implode( ', ', $skipped )
+			);
+		}
 		if ( $selected && ! $defaults && $addresses ) {
-			WC_Admin_Settings::add_error( __( 'Your selected shipping origins are no longer available. Select at least one origin and save again.', 'simple-sales-tax' ) );
+			$reselect = __( 'Your selected shipping origins are no longer available. Select at least one origin and save again.', 'simple-sales-tax' );
+			WC_Admin_Settings::add_error( trim( "$reselect $notice" ) );
+		} elseif ( $notice ) {
+			WC_Admin_Settings::add_message( $notice );
 		}
 		$default_ids = array_fill_keys( $defaults, true );
 		foreach ( $addresses as $address ) {

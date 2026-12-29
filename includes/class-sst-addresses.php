@@ -357,7 +357,7 @@ class SST_Addresses {
 		$saved_addresses = array_map( 'json_decode', (array) SST_Settings::get( 'addresses', array() ) );
 
 		if ( $fetch ) {
-			$addresses = self::fetch_origin_addresses( SST_Settings::get( 'tc_id' ), SST_Settings::get( 'tc_key' ) );
+			$addresses = self::fetch_origin_addresses( SST_Settings::get( 'tc_id' ), SST_Settings::get( 'tc_key' ), sst_get_api_version() );
 			if ( is_wp_error( $addresses ) ) {
 				// A legacy address migration must never match saved addresses against themselves.
 				return array();
@@ -410,45 +410,48 @@ class SST_Addresses {
 	/**
 	 * Fetch origins without reading or saving settings. Both tax API modes use v1 GetLocations.
 	 *
-	 * @param string $api_id  TaxCloud v1 API ID.
-	 * @param string $api_key TaxCloud v1 API key.
+	 * @param string   $api_id      TaxCloud v1 API ID.
+	 * @param string   $api_key     TaxCloud v1 API key.
+	 * @param string   $api_version API that will use the origins.
+	 * @param string[] $skipped     Names or IDs of locations the selected API cannot use.
 	 * @return SST_Origin_Address[]|WP_Error Locations by ID, or an error if the list could not be retrieved.
 	 */
-	public static function fetch_origin_addresses( $api_id, $api_key ) {
-		if ( empty( $api_id ) || empty( $api_key ) ) {
+	public static function fetch_origin_addresses( $api_id, $api_key, $api_version = 'v1', &$skipped = array() ) {
+		$skipped = array();
+		if ( ! is_string( $api_id ) || empty( $api_id ) || ! is_string( $api_key ) || empty( $api_key ) ) {
 			return new WP_Error( 'sst_origin_credentials', __( 'Enter your TaxCloud API ID and API key to refresh shipping origins.', 'simple-sales-tax' ) );
 		}
 
 		require_once __DIR__ . '/class-sst-locations-client.php';
-		try {
-			$request   = new \TaxCloud\Request\GetLocations( $api_id, $api_key );
-			$locations = ( new SST_Locations_Client() )->GetLocations( $request );
-		} catch ( \TaxCloud\Exceptions\BaseException $ex ) {
-			SST_Logger::error( 'GetLocations failed: ' . get_class( $ex ) );
-			$locations = null;
-		}
-
-		if ( ! is_array( $locations ) ) {
-			return new WP_Error( 'sst_origin_fetch', __( 'Could not refresh TaxCloud shipping origins. Check your credentials and save again.', 'simple-sales-tax' ) );
+		$request   = new \TaxCloud\Request\GetLocations( $api_id, $api_key );
+		$locations = ( new SST_Locations_Client() )->fetch_locations( $request );
+		if ( is_wp_error( $locations ) ) {
+			return $locations;
 		}
 
 		$addresses = array();
-		foreach ( $locations as $location ) {
-			$location_id = $location instanceof \TaxCloud\Location ? $location->getLocationID() : null;
-			if ( ! ( is_string( $location_id ) || is_int( $location_id ) ) || '' === $location_id || isset( $addresses[ $location_id ] ) ) {
-				return new WP_Error( 'sst_origin_id', __( 'TaxCloud returned an invalid or duplicate shipping location ID. Check your locations and save again.', 'simple-sales-tax' ) );
+		foreach ( $locations as $id => $location ) {
+			// V1 Lookup accepts an empty street. V3 requires both a street and a city.
+			if ( '' === trim( $location->City ) || ( 'v3' === $api_version && '' === trim( $location->Address1 ) ) ) {
+				$name      = is_string( $location->Name ?? null ) ? trim( $location->Name ) : '';
+				$skipped[] = '' !== $name ? $name : '#' . $id;
+				continue;
 			}
 
-			$addresses[ $location_id ] = new SST_Origin_Address(
-				$location_id,
+			$addresses[ $id ] = new SST_Origin_Address(
+				$location->LocationID,
 				false,
-				$location->getAddress1(),
-				$location->getAddress2(),
-				$location->getCity(),
-				$location->getState(),
-				$location->getZip5(),
-				$location->getZip4()
+				$location->Address1,
+				$location->Address2,
+				$location->City,
+				$location->State,
+				$location->Zip5,
+				$location->Zip4
 			);
+		}
+
+		if ( $skipped ) {
+			SST_Logger::debug( 'GetLocations skipped incomplete addresses.', array( 'api_version' => $api_version, 'location_count' => count( $skipped ) ) );
 		}
 
 		return $addresses;
