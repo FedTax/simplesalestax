@@ -548,7 +548,7 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 
 			// Logging
-			SST_Logger::order_log( __( 'Shipping methods and items assigned to packages.', 'simple-sales-tax' ), $this->order->get_id(), $packages );
+			SST_Logger::order_log( __( 'Shipping methods and items assigned to packages.', 'simple-sales-tax' ), $this->order->get_id(), array( 'package_count' => count( $packages ) ) );
 		} elseif ( $items ) {
 			/**
 			 * If there are no shipping lines added to the order, we assume that
@@ -575,7 +575,7 @@ class SST_Order extends SST_Abstract_Cart {
 			);
 
 			// Logging
-			SST_Logger::order_log( __( 'No shipping method but items assigned to packages.', 'simple-sales-tax' ), $this->order->get_id(), $packages );
+			SST_Logger::order_log( __( 'No shipping method but items assigned to packages.', 'simple-sales-tax' ), $this->order->get_id(), array( 'package_count' => count( $packages ) ) );
 		}
 
 		return $packages;
@@ -706,7 +706,7 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		// Logging
-		SST_Logger::order_log( __( 'Final shipping packages:', 'simple-sales-tax' ), $this->order->get_id(), $packages );
+		SST_Logger::order_log( __( 'Final shipping packages:', 'simple-sales-tax' ), $this->order->get_id(), array( 'package_count' => count( $packages ) ) );
 
 		return apply_filters( 'wootax_order_packages', $packages, $this->order );
 	}
@@ -1031,7 +1031,7 @@ class SST_Order extends SST_Abstract_Cart {
 				) );
 			}
 			// Logging
-			SST_Logger::order_log( __( 'Destination address is invalid.', 'simple-sales-tax' ), $this->order->get_id(), $ex->getMessage() );
+			SST_Logger::order_log( __( 'Destination address is invalid.', 'simple-sales-tax' ), $this->order->get_id(), $this->safe_api_detail( $ex->getMessage() ) );
 			return null;
 		}
 	}
@@ -1081,9 +1081,10 @@ class SST_Order extends SST_Abstract_Cart {
 		if ( 'data_mover' === sst_integration_mode() ) {
 			$result = $this->capture_data_import( false );
 			if ( is_wp_error( $result ) ) {
-				SST_Logger::order_log( $result->get_error_message(), $order->get_id() );
+				$detail = $this->safe_api_detail( $result->get_error_message() );
+				SST_Logger::order_log( $detail, $order->get_id() );
 				if ( 'sst_capture_unavailable' !== $result->get_error_code() ) {
-					$this->handle_error( sprintf( 'TaxCloud capture #%d: %s', $order->get_id(), $result->get_error_message() ) );
+					$this->handle_error( sprintf( 'TaxCloud capture #%d: %s', $order->get_id(), $detail ) );
 				}
 				return false;
 			}
@@ -1166,9 +1167,6 @@ class SST_Order extends SST_Abstract_Cart {
 			$packages = $this->do_lookup();
 		}
 
-		// Logging
-		SST_Logger::order_log( __( 'Capturing order packages:', 'simple-sales-tax' ), $order->get_id(), $packages );
-
 		if ( ! $this->has_capturable_packages( $packages ) ) {
 			$this->handle_error(
 				sprintf(
@@ -1190,7 +1188,18 @@ class SST_Order extends SST_Abstract_Cart {
 		do_action( 'sst_before_order_capture', $order, $packages );
 
 		// Capture with the API that created the saved lookup package.
-		if ( 'v3' === $this->get_packages_api_version( $packages ) ) {
+		$api_version = $this->get_packages_api_version( $packages );
+		SST_Logger::order_log(
+			__( 'Capturing order packages:', 'simple-sales-tax' ),
+			$order->get_id(),
+			array(
+				'api_version'   => $api_version,
+				'package_count' => count( $packages ),
+				'cart_ids'      => array_map( array( $this, 'safe_api_detail' ), array_column( $packages, 'cart_id' ) ),
+			)
+		);
+
+		if ( 'v3' === $api_version ) {
 			return $this->capture_order_v3( $packages, $order );
 		}
 
@@ -1198,6 +1207,12 @@ class SST_Order extends SST_Abstract_Cart {
 		foreach ( $packages as $key => $package ) {
 			$now      = gmdate( 'c' );
 			$order_id = $this->get_package_order_id( $key, $package );
+
+			// The SDK request includes credentials in both JSON and its protected properties.
+			$log_context = array(
+				'order_id' => $this->safe_api_detail( $order_id ),
+				'cart_id'  => $this->safe_api_detail( $package['cart_id'] ),
+			);
 
 			try {
 				$request = new TaxCloud\Request\AuthorizedWithCapture(
@@ -1210,23 +1225,22 @@ class SST_Order extends SST_Abstract_Cart {
 					$now
 				);
 
-				// Logging
-				SST_Logger::order_log( __( 'Sending AuthorizedWithCapture request.', 'simple-sales-tax' ), $order->get_id(), wp_json_encode( $request ) );
+				SST_Logger::order_log( __( 'Sending AuthorizedWithCapture request.', 'simple-sales-tax' ), $order->get_id(), $log_context );
 
 				TaxCloud()->AuthorizedWithCapture( $request );
 
-				// Logging
-				SST_Logger::order_log( __( 'AuthorizedWithCapture request successfully sent.', 'simple-sales-tax' ), $order->get_id(), $request );
+				SST_Logger::order_log( __( 'AuthorizedWithCapture request successfully sent.', 'simple-sales-tax' ), $order->get_id(), $log_context );
 			} catch ( Exception $ex ) {
-				// Logging
-				SST_Logger::order_log( __( 'Failed to capture order.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
+				$log_context['exception'] = get_class( $ex );
+				$log_context['code']      = $ex->getCode();
+				SST_Logger::order_log( __( 'Failed to capture order.', 'simple-sales-tax' ), $order->get_id(), $log_context );
 
 				$this->handle_error(
 					sprintf(
 						/* translators: 1 - WooCommerce order ID, 2 - Error message from TaxCloud */
 						__( 'Failed to capture order %1$d: %2$s.', 'simple-sales-tax' ),
 						$order->get_id(),
-						$ex->getMessage()
+						$this->safe_api_detail( $ex->getMessage() )
 					)
 				);
 
@@ -1380,7 +1394,7 @@ class SST_Order extends SST_Abstract_Cart {
 		$api_version = $data_mover ? 'v3' : $this->get_packages_api_version( $packages );
 
 		// Logging
-		SST_Logger::order_log( __( 'Refunding order packages:', 'simple-sales-tax' ), $order->get_id(), $packages );
+		SST_Logger::order_log( __( 'Refunding order packages:', 'simple-sales-tax' ), $order->get_id(), array( 'package_count' => count( $packages ) ) );
 
 		if ( empty( $packages ) ) {
 			$message = sprintf(
@@ -1450,7 +1464,7 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 
 			// Logging
-			SST_Logger::order_log( __( 'Refunding order items:', 'simple-sales-tax' ), $order->get_id(), $refund_items );
+			SST_Logger::order_log( __( 'Refunding order items:', 'simple-sales-tax' ), $order->get_id(), array( 'item_count' => count( $refund_items ) ) );
 
 			if ( ! empty( $refund_items ) ) {
 				$order_id = $this->get_package_order_id(
@@ -1471,20 +1485,21 @@ class SST_Order extends SST_Abstract_Cart {
 					$response = $txc_refund->refund_order( $order_id, $refund_args );
 
 					if ( is_wp_error( $response ) ) {
+						$detail = $this->safe_api_detail( $response->get_error_message() );
 						/* translators: %s: TaxCloud package order ID. */
-						SST_Logger::order_log( sprintf( __( 'Failed to refund package %s in TaxCloud.', 'simple-sales-tax' ), $order_id ), $order->get_id(), $response->get_error_message() );
+						SST_Logger::order_log( sprintf( __( 'Failed to refund package %s in TaxCloud.', 'simple-sales-tax' ), $this->safe_api_detail( $order_id ) ), $order->get_id(), $detail );
 						$message = sprintf(
 							/* translators: 1 - WooCommerce order ID, 2 - Error message from TaxCloud */
 							__( 'Failed to sync refund for order %1$d to TaxCloud: %2$s.', 'simple-sales-tax' ),
 							$order->get_id(),
-							$response->get_error_message()
+							$detail
 						);
 						$this->handle_error( $message );
 						$order->add_order_note( $message );
 						return false;
 					} elseif ( ! empty( $response ) ) {
 						/* translators: %s: TaxCloud package order ID. */
-						SST_Logger::order_log( sprintf( __( 'Refund request response for package %s in TaxCloud.', 'simple-sales-tax' ), $order_id ), $order->get_id(), $response );
+						SST_Logger::order_log( sprintf( __( 'Refund request response for package %s in TaxCloud.', 'simple-sales-tax' ), $this->safe_api_detail( $order_id ) ), $order->get_id() );
 					}
 				} else {
 					try {
@@ -1496,19 +1511,18 @@ class SST_Order extends SST_Abstract_Cart {
 							gmdate( 'c' )
 						);
 
-						// Logging
-						SST_Logger::order_log( __( 'Refund request sent.', 'simple-sales-tax' ), $order->get_id(), $request );
+						SST_Logger::order_log( __( 'Refund request sent.', 'simple-sales-tax' ), $order->get_id(), array( 'order_id' => $this->safe_api_detail( $order_id ) ) );
 
 						TaxCloud()->Returned( $request );
 					} catch ( Exception $ex ) {
-						// Logging
-						SST_Logger::order_log( __( 'Refund request failed.', 'simple-sales-tax' ), $order->get_id(), $ex->getMessage() );
+						$detail = $this->safe_api_detail( $ex->getMessage() );
+						SST_Logger::order_log( __( 'Refund request failed.', 'simple-sales-tax' ), $order->get_id(), $detail );
 
 						$message = sprintf(
 							/* translators: 1 - WooCommerce order ID, 2 - Error message from TaxCloud */
 							__( 'Failed to sync refund for order %1$d to TaxCloud: %2$s.', 'simple-sales-tax' ),
 							$order->get_id(),
-							$ex->getMessage()
+							$detail
 						);
 						$this->handle_error( $message );
 						$order->add_order_note( $message );
@@ -2209,11 +2223,11 @@ class SST_Order extends SST_Abstract_Cart {
 					'TaxCloud Data Import response did not match the upload.',
 					$this->order->get_id(),
 					array(
-						'order_id'           => $id,
-						'expected_exemption' => $payload['exemption'] ?? null,
-						'returned_exemption' => $remote['exemption'] ?? null,
-						'expected_tax'       => array_column( $payload['lineItems'], 'tax' ),
-						'returned_tax'       => is_array( $remote['lineItems'] ?? null ) ? array_column( $remote['lineItems'], 'tax' ) : array(),
+						'order_id'           => $this->safe_api_detail( $id ),
+						'expected_exemption' => $this->safe_api_detail( $payload['exemption']['exemptionId'] ?? '' ),
+						'returned_exemption' => $this->safe_api_detail( $remote['exemption']['exemptionId'] ?? '' ),
+						'expected_tax'       => $this->import_log_taxes( $payload['lineItems'] ),
+						'returned_tax'       => $this->import_log_taxes( $remote['lineItems'] ?? array() ),
 					)
 				);
 				return new WP_Error( 'sst_capture_mismatch', __( 'TaxCloud returned an order that could not be matched to this upload. The order already exists in TaxCloud. Review its certificate and tax amounts with TaxCloud support. If a correction is needed, have support void the TaxCloud order before retrying capture.', 'simple-sales-tax' ) );
@@ -2263,6 +2277,20 @@ class SST_Order extends SST_Abstract_Cart {
 		$this->order->delete_meta_data( self::$prefix . 'data_import_upload' );
 		$this->order->save_meta_data();
 		return true;
+	}
+
+	/**
+	 * Only include numeric tax details in Data Import mismatch logs.
+	 */
+	private function import_log_taxes( $items ) {
+		$taxes = array();
+		foreach ( array_column( (array) $items, 'tax' ) as $tax ) {
+			$taxes[] = array(
+				'amount' => is_numeric( $tax['amount'] ?? null ) ? $tax['amount'] : null,
+				'rate'   => is_numeric( $tax['rate'] ?? null ) ? $tax['rate'] : null,
+			);
+		}
+		return $taxes;
 	}
 
 	/**
@@ -2333,13 +2361,23 @@ class SST_Order extends SST_Abstract_Cart {
 			);
 
 			if ( is_wp_error( $response ) ) {
-				SST_Logger::order_log( __( 'Failed to create order from cart in TaxCloud.', 'simple-sales-tax' ), $order->get_id(), $response->get_error_message() );
+				$data = $response->get_error_data();
+				SST_Logger::order_log(
+					__( 'Failed to create order from cart in TaxCloud.', 'simple-sales-tax' ),
+					$order->get_id(),
+					array(
+						'order_id' => $this->safe_api_detail( $order_id ),
+						'cart_id'  => $this->safe_api_detail( $cart_id ),
+						'code'     => $this->safe_api_detail( $response->get_error_code() ),
+						'status'   => is_array( $data ) ? (int) ( $data['status'] ?? 0 ) : 0,
+					)
+				);
 				$this->handle_error(
 					sprintf(
 						/* translators: 1 - WooCommerce order ID, 2 - Error message from TaxCloud */
 						__( 'Failed to capture order %1$d in TaxCloud: %2$s', 'simple-sales-tax' ),
 						$order->get_id(),
-						$response->get_error_message()
+						$this->safe_api_detail( $response->get_error_message() )
 					)
 				);
 				return false;

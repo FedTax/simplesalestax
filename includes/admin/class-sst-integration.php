@@ -377,7 +377,7 @@ class SST_Integration extends WC_Integration {
 	/**
 	 * Get SST settings formatted for the debug report.
 	 *
-	 * @return string
+	 * @return array
 	 */
 	protected function get_settings_for_report() {
 		$settings             = array();
@@ -389,7 +389,8 @@ class SST_Integration extends WC_Integration {
 
 		foreach ( SST_Settings::get_form_fields() as $key => $field ) {
 			if ( ! in_array( $field['type'], $excluded_field_types, true ) ) {
-				$settings[ $key ] = SST_Settings::get( $key );
+				$value            = SST_Settings::get( $key );
+				$settings[ $key ] = in_array( $key, array( 'tc_id', 'tc_key' ), true ) && '' !== $value ? '[redacted]' : $value;
 			}
 		}
 
