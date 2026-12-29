@@ -463,12 +463,23 @@ class SST_Integration extends WC_Integration {
 		$addresses   = SST_Addresses::fetch_origin_addresses( $login, $key, $api_version, $skipped );
 		$same_login  = $login === SST_Settings::get( 'tc_id' );
 		if ( is_wp_error( $addresses ) ) {
+			$refresh_error = $addresses->get_error_message();
 			if ( ! $same_login || $key !== SST_Settings::get( 'tc_key' ) ) {
-				WC_Admin_Settings::add_error( $addresses->get_error_message() . ' ' . __( 'Settings were not saved.', 'simple-sales-tax' ) );
+				WC_Admin_Settings::add_error( $refresh_error . ' ' . __( 'Settings were not saved.', 'simple-sales-tax' ) );
 				return get_option( 'woocommerce_wootax_settings', array() );
 			}
-			WC_Admin_Settings::add_error( $addresses->get_error_message() );
+
 			$addresses = SST_Addresses::get_origin_addresses();
+			if ( 'v3' === $api_version && 'v1' === sst_get_api_version() ) {
+				foreach ( $addresses as $address ) {
+					if ( ! SST_Addresses::origin_has_required_fields( $address->getAddress1(), $address->getCity(), $api_version ) ) {
+						$settings['api_version'] = 'v1';
+						$refresh_error          .= ' ' . __( 'The API version remains V1 because a saved shipping origin is missing a street address or city required by V3.', 'simple-sales-tax' );
+						break;
+					}
+				}
+			}
+			WC_Admin_Settings::add_error( $refresh_error );
 		} elseif ( $same_login ) {
 			$saved     = array_map( 'json_decode', (array) SST_Settings::get( 'addresses', array() ) );
 			$addresses = SST_Addresses::order_origin_addresses( $addresses, $saved );

@@ -408,6 +408,19 @@ class SST_Addresses {
 	}
 
 	/**
+	 * Check the street and city requirements for an origin.
+	 *
+	 * @param string|null $street      Street address.
+	 * @param string|null $city        City name.
+	 * @param string      $api_version API that will use the origin.
+	 * @return bool
+	 */
+	public static function origin_has_required_fields( $street, $city, $api_version ) {
+		// V1 Lookup accepts an empty street. V3 requires both a street and a city.
+		return '' !== trim( (string) $city ) && ( 'v3' !== $api_version || '' !== trim( (string) $street ) );
+	}
+
+	/**
 	 * Fetch origins without reading or saving settings. Both tax API modes use v1 GetLocations.
 	 *
 	 * @param string   $api_id      TaxCloud v1 API ID.
@@ -431,8 +444,7 @@ class SST_Addresses {
 
 		$addresses = array();
 		foreach ( $locations as $id => $location ) {
-			// V1 Lookup accepts an empty street. V3 requires both a street and a city.
-			if ( '' === trim( $location->City ) || ( 'v3' === $api_version && '' === trim( $location->Address1 ) ) ) {
+			if ( ! self::origin_has_required_fields( $location->Address1, $location->City, $api_version ) ) {
 				$name      = is_string( $location->Name ?? null ) ? trim( $location->Name ) : '';
 				$skipped[] = '' !== $name ? $name : '#' . $id;
 				continue;

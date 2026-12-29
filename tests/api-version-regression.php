@@ -623,11 +623,27 @@ namespace {
 	Routing_Http::$locations = array( $no_street );
 	$save_origins( array( 'default_origin_addresses' => array( '33' ) ) );
 	expect_same( 33, SST_Addresses::get_default_address()->getID(), 'V1 keeps a blank-street location as the only default' );
+	$cached_origins = SST_Settings::get( 'addresses' );
+	Routing_Http::$fail = true;
+	$save_origins( array( 'api_version' => 'v3', 'log_requests' => 'no' ) );
+	expect_same( 'v1', sst_get_api_version(), 'A timeout keeps V1 if the saved origins are incompatible with V3' );
+	expect_same( $cached_origins, SST_Settings::get( 'addresses' ), 'The timeout preserves the working origin cache' );
+	expect_same( 33, SST_Addresses::get_default_address()->getID(), 'The timeout preserves the working default' );
+	expect_same( 'no', SST_Settings::get( 'log_requests' ), 'The timeout still allows unrelated settings to be saved' );
+	expect_same( true, false !== strpos( WC_Admin_Settings::$errors[0], 'API version remains V1' ), 'The notice explains why the API version did not change' );
+	Routing_Http::$fail = false;
 	Routing_Http::$locations[] = $first;
 	$save_origins( array( 'api_version' => 'v3' ) );
 	expect_same( array( 11 ), array_keys( SST_Addresses::get_origin_addresses() ), 'A version change checks locations against the submitted API version' );
 	expect_same( null, SST_Addresses::get_default_address(), 'Switching to V3 drops the incomplete default' );
 	expect_same( true, false !== strpos( WC_Admin_Settings::$errors[0], 'Madison warehouse' ), 'The reselect notice identifies the skipped default' );
+	$save_origins( array( 'api_version' => 'v1', 'default_origin_addresses' => array( '11' ) ) );
+	Routing_Http::$locations = array( $first );
+	$save_origins();
+	Routing_Http::$fail = true;
+	$save_origins( array( 'api_version' => 'v3' ) );
+	expect_same( 'v3', sst_get_api_version(), 'A timeout does not block a V3 switch if all cached origins are compatible' );
+	expect_same( 11, SST_Addresses::get_default_address()->getID(), 'A compatible cached default survives the switch' );
 
 	Routing_Http::reset( 'v3' );
 	Routing_Http::$options = array( 'api_version' => 'v3', 'address_mismatch' => false, 'addresses' => array() );
