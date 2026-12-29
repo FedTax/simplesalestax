@@ -6,6 +6,9 @@ namespace TaxCloud {
 	class Client {
 		public function __call( $method, $args ) {
 			\Routing_Http::$v1[] = array( $method, $args[0] );
+			if ( '' !== \Routing_Http::$v1_error ) {
+				throw new \RuntimeException( \Routing_Http::$v1_error );
+			}
 			if ( \Routing_Http::$fail ) {
 				$echo = in_array( $method, array( 'Lookup', 'AuthorizedWithCapture', 'Returned' ), true ) ? json_encode( $args[0] ) : '';
 				throw new \RuntimeException( 'TaxCloud rejected the request.' . $echo );
@@ -28,6 +31,7 @@ namespace {
 	define( 'WEEK_IN_SECONDS', 604800 );
 	define( 'HOUR_IN_SECONDS', 3600 );
 	define( 'SST_DEFAULT_FEE_TIC', 10010 );
+	define( 'SST_DEFAULT_SHIPPING_TIC', '11010' );
 	define( 'SST_SINGLE_PURCHASE_CERT_ID', 'single-purchase' );
 	define( 'SST_SHIPPING_ITEM', 'SHIPPING' );
 	define( 'DB_NAME', 'modeled_order_store' );
@@ -51,6 +55,7 @@ namespace {
 		public static $v1 = array();
 		public static $v3 = array();
 		public static $fail = false;
+		public static $v1_error = '';
 		public static $body = array();
 		public static $options = array();
 		public static $transients = array();
@@ -69,6 +74,7 @@ namespace {
 			self::$user_meta = array();
 			SST_Rate_Limit::$count = 0;
 			self::$fail = false;
+			self::$v1_error = '';
 			self::$body = array();
 			self::$import = false;
 			self::$remote = array();
@@ -162,6 +168,7 @@ namespace {
 	function add_action() {}
 	function do_action() {}
 	function add_filter() {}
+	function has_filter() { return false; }
 	function apply_filters( $hook, $value ) { return 'sst_should_capture_order' === $hook ? Routing_Http::$capture_allowed : $value; }
 	function did_action() { return 0; }
 	function get_option( $key, $default = null ) { return 'woocommerce_wootax_settings' === $key ? Routing_Http::$options : $default; }
@@ -173,6 +180,7 @@ namespace {
 	function wp_get_current_user() { return new WP_User( 42 ); }
 	function delete_transient( $key ) { unset( Routing_Http::$transients[ $key ] ); }
 	function wc_get_price_decimals() { return 2; }
+	function wc_get_page_id() { return 0; }
 	function current_user_can( $capability ) { return Routing_Http::$denied_cap !== $capability; }
 	function check_ajax_referer( $action, $field, $stop ) { return $action === ( $_POST[ $field ] ?? null ); }
 	function wp_send_json_error( $body, $status ) { throw new Routing_Ajax_Response( $body['message'], $status ); }
@@ -184,12 +192,13 @@ namespace {
 	function update_user_meta( $user_id, $key, $value ) { Routing_Http::$user_meta[ $user_id ][ $key ] = $value; }
 	function delete_user_meta( $user_id, $key ) { unset( Routing_Http::$user_meta[ $user_id ][ $key ] ); }
 	function wp_date( $format, $timestamp = null ) { return date( $format, $timestamp ?? time() ); }
-	function wp_json_encode( $value ) { return json_encode( $value ); }
+	function wp_json_encode( $value, $flags = 0 ) { return json_encode( $value, $flags ); }
 	function is_wp_error( $value ) { return $value instanceof WP_Error; }
 	function maybe_unserialize( $value ) { return 'a:' === substr( $value, 0, 2 ) ? unserialize( $value ) : $value; }
 	function get_woocommerce_currency() { return 'USD'; }
 	function SST() { return (object) array( 'version' => 'test' ); }
-	function add_query_arg( $args, $url ) { return $url . '?' . http_build_query( $args ); }
+	function add_query_arg( $args, $url = '' ) { return $url . '?' . http_build_query( $args ); }
+	function wp_create_nonce( $action ) { return 'nonce-' . $action; }
 	function wp_remote_post( $url, $args ) { return Routing_Http::request( 'POST', $url, $args ); }
 	function wp_remote_get( $url, $args ) { return Routing_Http::request( 'GET', $url, $args ); }
 	function wp_remote_request( $url, $args ) { return Routing_Http::request( $args['method'], $url, $args ); }
@@ -206,6 +215,13 @@ namespace {
 		public function get_error_message() { return $this->message; }
 	}
 	class Routing_Ajax_Response extends RuntimeException {}
+	class WC_Integration {}
+	class WC_Blocks_Utils {
+		public static function has_block_in_page() { return false; }
+	}
+	class WP_Roles {
+		public function get_names() { return array(); }
+	}
 	class WP_User {
 		public $ID;
 		public $user_email = '';
@@ -354,7 +370,7 @@ namespace {
 	$plugin_root = getenv( 'SST_ROUTING_PLUGIN_ROOT' ) ?: dirname( __DIR__ );
 	foreach ( array( 'class-sst-settings.php', 'class-sst-logger.php', 'sst-functions.php', 'class-sst-certificates.php',
 		'class-sst-origin-address.php', 'class-sst-addresses.php', 'class-sst-tic.php',
-		'abstracts/class-sst-abstract-cart.php', 'class-sst-order.php', 'class-sst-order-controller.php', 'class-sst-ajax.php' ) as $file ) {
+		'abstracts/class-sst-abstract-cart.php', 'class-sst-order.php', 'class-sst-order-controller.php', 'class-sst-ajax.php', 'admin/class-sst-integration.php' ) as $file ) {
 		require $plugin_root . '/includes/' . $file;
 	}
 
@@ -569,6 +585,60 @@ namespace {
 	$calculation->calculate_taxes();
 	check_logs( 'Lookup failure with a connection URL', $calculation->errors );
 	expect_same( 'Failed to calculate sales tax: Authorization failed for [redacted] at /connections/[redacted]/carts', $calculation->errors[0], 'Preserve safe error details' );
+
+	$credential_errors = array(
+		'Invalid apiLoginID and/or apiKey' => 'Invalid apiLoginID and/or apiKey',
+		'APILoginID and/or APIKey is invalid' => 'APILoginID and/or APIKey is invalid',
+		'The Merchant for this APILoginID has been disabled' => 'The Merchant for this APILoginID has been disabled',
+		'Rejected "apiKey":"old-secret\\"with spaces" during lookup' => 'Rejected [redacted] during lookup',
+		'Rejected tc_id=old-secret-login&tc_key=old-secret-key while authenticating' => 'Rejected [redacted]&[redacted] while authenticating',
+		'Rejected Authorization: Bearer old-secret-token for the connection' => 'Rejected [redacted] for the connection',
+		'Rejected request: {"apiLoginID":"old-secret-login","apiKey":"old-secret-key","destination":"Customer address"}' => 'Rejected request: [redacted]',
+	);
+	foreach ( $credential_errors as $reason => $expected ) {
+		Routing_Http::reset( 'v1' );
+		$calculation = new Routing_Calculation( new WC_Order() );
+		$calculation->test_package = array( 'response' => new WP_Error( 'lookup_error', $reason ) );
+		$calculation->calculate_taxes();
+		expect_same( array( "Failed to calculate sales tax: $expected" ), $calculation->errors, 'Credential error keeps the readable rejection detail' );
+	}
+
+	Routing_Http::reset( 'v1' );
+	$disabled_merchant = 'The Merchant for this APILoginID has been disabled';
+	Routing_Http::$v1_error = $disabled_merchant;
+	$wc_order = new WC_Order();
+	$order    = new Routing_Order( $wc_order );
+	$order->set_packages( array( array(
+		'api_version'     => 'v1',
+		'cart_id'         => 'stored-cart',
+		'customer_id'     => 42,
+		'shipping_method' => 'flat_rate:7',
+		'cart_items'      => array( array( 'type' => 'shipping', 'id' => 'SHIPPING', 'tic' => 11010, 'price' => 10, 'qty' => 1 ) ),
+	) ) );
+	expect_same( false, $order->do_capture(), 'V1 capture fails for a disabled merchant' );
+	expect_same( array( "Failed to capture order 42: $disabled_merchant." ), $order->errors, 'V1 capture preserves the rejection reason' );
+	expect_same( 'pending', $order->get_taxcloud_status(), 'Rejected capture stays pending' );
+	$order->update_meta( 'status', 'captured' );
+	expect_same( false, $order->do_refund( new Routing_Refund() ), 'V1 refund fails for a disabled merchant' );
+	expect_same( array( "Failed to sync refund for order 42 to TaxCloud: $disabled_merchant." ), $wc_order->notes, 'V1 refund note preserves the rejection reason' );
+	expect_same( 'captured', $order->get_taxcloud_status(), 'Rejected refund stays captured' );
+
+	Routing_Http::reset( 'v3' );
+	SST_Settings::set( 'addresses', array( '{"city":"Raleigh"}' ) );
+	$integration = new class extends SST_Integration {
+		public function __construct() {}
+		public function generate_debug_report() { return parent::generate_debug_report(); }
+		protected function get_system_status_report() { return array(); }
+		protected function tail_log( $handle, $lines = 1 ) { return 'N/A'; }
+	};
+	$report = $integration->generate_debug_report();
+	foreach ( array( 'tc_id' => 'test-login', 'tc_key' => 'test-connection' ) as $key => $secret ) {
+		expect_same( true, false !== strpos( $report, '"' . $key . '": "[redacted]"' ), "$key is masked in the report" );
+		expect_same( false, strpos( $report, $secret ), "$key value is absent from the report" );
+		expect_same( $secret, SST_Settings::get( $key ), "$key is still available for TaxCloud requests" );
+	}
+	expect_same( true, false !== strpos( $report, '"api_version": "v3"' ), 'Report preserves the API version' );
+	expect_same( true, false !== strpos( $report, '"city": "Raleigh"' ), 'Report preserves decoded origin addresses' );
 
 	Routing_Http::reset( 'v3' );
 	$valid_cart['lineItems'] = array_reverse( $valid_cart['lineItems'] );

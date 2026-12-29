@@ -88,19 +88,38 @@ abstract class SST_Abstract_Cart {
 	 * Keep ordinary rejection details usable in logs, notices and order notes.
 	 */
 	protected function safe_api_detail( $value ) {
-		if ( ! is_scalar( $value ) || preg_match( '/api[\s_-]?(?:login[\s_-]?id|key)|authorization["\'\s]*[:=]|\bbearer\s+|access_?token|connection_?id|tc_(?:id|key)/i', (string) $value ) ) {
+		if ( ! is_scalar( $value ) ) {
+			return '[redacted]';
+		}
+
+		$credential_field = '(?:api[\s_-]?(?:login[\s_-]?id|key)|authorization|access_?token|connection_?id|tc_(?:id|key))';
+		$credential_value = <<<'REGEX'
+		(?:"(?:[^"\\]++|\\.)*+(?:"|$)|'(?:[^'\\]++|\\.)*+(?:'|$)|(?:(?:Bearer|Basic)\h+)?[^\s&,;"'<>\]}]+)
+		REGEX;
+		$detail = preg_replace(
+			array(
+				// An echoed JSON request can also contain customer and order data.
+				'~\{.*"' . $credential_field . '"\s*:.*\}\s*$~is',
+				// Match a value assignment, leaving field names in ordinary prose alone.
+				'~(?<![\w-])["\']?' . $credential_field . '["\']?\s*(?:=>|[:=])\s*' . $credential_value . '~is',
+				'~\bBearer\h+[^\s,;"\'<>\]}]+~i',
+			),
+			'[redacted]',
+			(string) $value
+		);
+		if ( null === $detail ) {
 			return '[redacted]';
 		}
 
 		$replacements = array();
 		foreach ( array( $this->api_id, $this->api_key ) as $secret ) {
 			if ( is_string( $secret ) && '' !== $secret ) {
-				$replacements[ $secret ]                  = '[redacted]';
+				$replacements[ $secret ]                 = '[redacted]';
 				$replacements[ rawurlencode( $secret ) ] = '[redacted]';
 			}
 		}
 
-		return strtr( (string) $value, $replacements );
+		return strtr( $detail, $replacements );
 	}
 
 	/**
