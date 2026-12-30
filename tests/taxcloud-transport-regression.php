@@ -79,6 +79,7 @@ $quote   = $ok + array( 'CartID' => 'cart', 'CartItemsResponse' => array( array(
 $client->responses = array( $quote, $ok, 28, $quote );
 SST_V3_Test::same( array( 'cart' => array( 1.25 ) ), $client->Lookup( $lookup ) );
 SST_V3_Test::same( true, $client->AuthorizedWithCapture( $capture ) );
+SST_V3_Test::same( null, $client->sent[1]['connect'], 'Capture keeps its original connection budget.' );
 SST_V3_Test::same( array(), SST_Logger::$events );
 SST_V3_Test::same( array( 'cart' => array( 1.25 ) ), $client->Lookup( $lookup ) );
 SST_V3_Test::same( array( 'retrying', 'success' ), array_column( SST_Logger::$events, 'retry_outcome' ) );
@@ -126,6 +127,13 @@ putenv( 'PHP_TAXCLOUD_CONNECT_TIMEOUT=2' );
 $client->responses = array( $quote );
 $client->Lookup( $lookup );
 SST_V3_Test::same( 2, end( $client->sent )['connect'] );
+foreach ( array( 'v3.calculate_tax' => 2, 'v3.create_order' => null, 'v3.refund_order' => null ) as $operation => $connect ) {
+	SST_TaxCloud_Transport::request( $operation, static function ( $timeout, $connect_timeout, &$info ) use ( $operation, $connect ) {
+		SST_V3_Test::same( 30, $timeout, $operation );
+		SST_V3_Test::same( $connect, $connect_timeout, $operation );
+		return array();
+	} );
+}
 putenv( 'PHP_TAXCLOUD_CONNECT_TIMEOUT' );
 
 $transient = new WP_Error( 'http_request_failed', 'cURL error 28: https://example.invalid/connections/test-connection' );

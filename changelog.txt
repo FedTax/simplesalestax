@@ -5,7 +5,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). This p
 - [Unreleased] =
 
 Changed:
-- [DEV-8214] Improved resilience to transient network errors during checkout with shorter connection timeouts, one retry for safe lookups and diagnostic timing logs.
+- [DEV-8214] Improved resilience to transient network errors during checkout with shorter connection timeouts and one retry for eligible lookups, plus diagnostic timing logs.
 
 - [8.4.25] - 2026-12-15 =
 

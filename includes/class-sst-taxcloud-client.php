@@ -50,16 +50,23 @@ class SST_TaxCloud_Client extends TaxCloud\Client {
 			curl_reset( $this->handle ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_reset -- Clear previous request options.
 		}
 
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt_array -- Retain SDK trust store and separate timeouts.
-		if ( $this->handle && curl_setopt_array( $this->handle, array(
+		// libcurl may resend a POST if a reused connection drops before any response.
+		// Use a fresh connection for operations that must only be sent once.
+		$options = array(
 			CURLOPT_URL            => $url,
 			CURLOPT_HTTPHEADER     => $headers,
 			CURLOPT_RETURNTRANSFER => true,
 			CURLOPT_TIMEOUT        => $timeout,
-			CURLOPT_CONNECTTIMEOUT => $connect,
+			CURLOPT_FRESH_CONNECT  => null === $connect,
 			CURLOPT_CAINFO         => __DIR__ . '/vendor/fedtax/php-taxcloud/cacert.pem',
 			CURLOPT_POSTFIELDS     => $body,
-		) ) ) {
+		);
+		if ( null !== $connect ) {
+			$options[ CURLOPT_CONNECTTIMEOUT ] = $connect;
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt_array -- Retain SDK trust store and separate timeouts.
+		if ( $this->handle && curl_setopt_array( $this->handle, $options ) ) {
 			$result = curl_exec( $this->handle ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_exec -- Use the configured SDK handle.
 			$info   = SST_TaxCloud_Transport::curl_info( $this->handle );
 			if ( false !== $result ) {

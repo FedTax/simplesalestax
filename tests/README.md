@@ -10,6 +10,9 @@ PHP cURL installed. It also runs in `npm run test:regression`. The test simulate
 transport failures below the V1 SDK and at the WordPress HTTP boundary for V3.
 It checks retry eligibility, request bodies, the time budget, order log isolation,
 credential redaction and successful Lookup and AuthorizedWithCapture responses.
+Run `php tests/v1-write-once-regression.php` to count actual capture and refund
+requests on a loopback server that drops their responses. This check also runs
+in `npm run test:regression`.
 
 For a local WooCommerce failure check, enable request logging and debug-level
 WooCommerce logs in a disposable environment. Use dummy credentials and point
@@ -19,8 +22,9 @@ test process. Inspect the `wootax` logs for the operation, attempt, errno, DNS,
 TCP, TLS, pretransfer, first-byte and total timings, HTTP status and primary IP.
 On a connection timeout, expect `retrying` then `fail-after-retry` for lookup
 and only `not-retried` for capture/refund. Confirm no URL, credentials or payload
-in the transport entries. The defaults are 5 seconds to connect and 30 seconds
-total per request including backoff and any retry.
+in the transport entries. Lookups eligible for retry default to a 5-second
+connection timeout. Single-attempt calls keep the existing connection budget.
+The default total is 30 seconds per request including backoff and any retry.
 
 ## Marketplace virtual item tax regression (DEV-10624)
 

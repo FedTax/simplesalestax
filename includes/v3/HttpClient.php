@@ -26,7 +26,9 @@ final class HttpClient {
 		$before = static function ( $ch, $request, $request_url ) use ( $url, $connect, &$handle ) {
 			if ( $request_url === $url ) {
 				$handle = $ch;
-				curl_setopt( $ch, CURLOPT_CONNECTTIMEOUT, $connect ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- WP has no separate connect timeout.
+				if ( null !== $connect ) {
+					curl_setopt( $ch, CURLOPT_CONNECTTIMEOUT, $connect ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- WP has no separate connect timeout.
+				}
 			}
 		};
 		// Requests throws before curl.after_request on errors. Collect the data

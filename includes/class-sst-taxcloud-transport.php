@@ -43,17 +43,20 @@ final class SST_TaxCloud_Transport {
 	/**
 	 * Run a transport once, allowing one retry within the original deadline.
 	 * The callback returns the unmodified response or a WP_Error and fills
-	 * $info by reference. Only transport failures are eligible for retry.
+	 * $info by reference. A null connection timeout preserves the transport's
+	 * default when the operation is ineligible for retry.
 	 */
 	public static function request( $operation, callable $send ) {
-		$timeout  = self::timeout( 'PHP_TAXCLOUD_REQUEST_TIMEOUT', 30 );
-		$connect  = self::timeout( 'PHP_TAXCLOUD_CONNECT_TIMEOUT', 5 );
-		$deadline = microtime( true ) + $timeout;
+		$retryable = in_array( $operation, self::RETRYABLE, true );
+		$timeout   = self::timeout( 'PHP_TAXCLOUD_REQUEST_TIMEOUT', 30 );
+		$connect   = $retryable ? self::timeout( 'PHP_TAXCLOUD_CONNECT_TIMEOUT', 5 ) : null;
+		$deadline  = microtime( true ) + $timeout;
 
 		for ( $attempt = 1; ; ++$attempt ) {
-			$info     = array();
-			$start    = microtime( true );
-			$response = $send( $timeout, min( $connect, $timeout ), $info );
+			$info            = array();
+			$start           = microtime( true );
+			$connect_timeout = $retryable ? min( $connect, $timeout ) : null;
+			$response        = $send( $timeout, $connect_timeout, $info );
 
 			if ( ! is_wp_error( $response ) ) {
 				if ( 2 === $attempt ) {
@@ -71,7 +74,7 @@ final class SST_TaxCloud_Transport {
 
 			$info += array( 'errno' => 0, 'total_time' => microtime( true ) - $start );
 			$retry = 1 === $attempt
-				&& in_array( $operation, self::RETRYABLE, true )
+				&& $retryable
 				&& in_array( $info['errno'], array( 6, 7, 28, 35, 55, 56 ), true )
 				&& ( $info['http_code'] ?? 0 ) < 400;
 
