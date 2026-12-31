@@ -2,10 +2,12 @@
 
 defined( 'ABSPATH' ) || exit;
 
+require_once __DIR__ . '/class-sst-taxcloud-client.php';
+
 /**
- * Fetch and validate the GetLocations payload using the v1 SDK transport.
+ * Fetch and validate the GetLocations payload using the shared V1 transport.
  */
-class SST_Locations_Client extends \TaxCloud\Client {
+class SST_Locations_Client extends SST_TaxCloud_Client {
 
 	/**
 	 * @param \TaxCloud\Request\GetLocations $request Request body.
@@ -15,7 +17,8 @@ class SST_Locations_Client extends \TaxCloud\Client {
 		try {
 			$body = $this->post( 'GetLocations', $request );
 		} catch ( \TaxCloud\Exceptions\RequestException $exception ) {
-			if ( preg_match( '/\b(?:timeout|timed?\s*out)\b/i', $exception->getMessage() ) ) {
+			// The SDK's WordPress fallback can report timeouts as text.
+			if ( 28 === $exception->getCode() || preg_match( '/\b(?:timeout|timed?\s*out)\b/i', $exception->getMessage() ) ) {
 				return self::failure( 'sst_origin_timeout', __( 'TaxCloud did not respond in time while refreshing shipping origins. Try saving again.', 'simple-sales-tax' ) );
 			}
 

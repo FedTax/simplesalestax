@@ -1,5 +1,5 @@
 <?php
-/** Run with: php tests/api-version-regression.php. No external requests or database writes. */
+/** Run with: php -d disable_functions=curl_init tests/api-version-regression.php. No external requests or database writes. */
 
 namespace TaxCloud {
 	// Replace only the legacy network client; requests and plugin routing are real.
@@ -38,6 +38,11 @@ namespace TaxCloud {
 }
 
 namespace {
+	// Keep the shared V1 client on the SDK stub used by these routing fixtures.
+	if ( function_exists( 'curl_init' ) ) {
+		throw new \RuntimeException( 'Run this fixture with php -d disable_functions=curl_init tests/api-version-regression.php.' );
+	}
+
 	define( 'ABSPATH', __DIR__ . '/' );
 	define( 'DAY_IN_SECONDS', 86400 );
 	define( 'WEEK_IN_SECONDS', 604800 );

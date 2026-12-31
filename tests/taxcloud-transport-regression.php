@@ -9,7 +9,7 @@ define( 'SST_TAXCLOUD_STAGING', false );
 require __DIR__ . '/api-v3/bootstrap.php';
 require __DIR__ . '/api-v3/fixtures.php';
 require dirname( __DIR__ ) . '/includes/vendor/autoload.php';
-require dirname( __DIR__ ) . '/includes/class-sst-taxcloud-client.php';
+require dirname( __DIR__ ) . '/includes/class-sst-locations-client.php';
 
 function __( $message ) { return $message; }
 function esc_html( $message ) { return htmlspecialchars( $message ); }
@@ -39,10 +39,11 @@ class SST_Logger {
 	public static function order_log( $message, $id, $context ) {
 		self::$orders[] = $id;
 	}
+	public static function error( $message, $context ) {}
 }
 
 // Exercise the SDK's own request serialization, response parsing and exceptions.
-class Transport_Test_Client extends SST_TaxCloud_Client {
+class Transport_Test_Client extends SST_Locations_Client {
 	public $responses = array();
 	public $sent = array();
 
@@ -55,7 +56,7 @@ class Transport_Test_Client extends SST_TaxCloud_Client {
 		$response = array_shift( $this->responses );
 		if ( is_int( $response ) ) {
 			$info = array( 'errno' => $response, 'http_code' => 0 );
-			return new WP_Error( 'http_request_failed', 'Unavailable' );
+			return new WP_Error( 'http_request_failed', 'Unavailable', array( 'errno' => $response ) );
 		}
 		$info = array( 'errno' => 0, 'http_code' => 200 );
 		return json_encode( $response );
@@ -135,6 +136,26 @@ foreach ( array( 'v3.calculate_tax' => 2, 'v3.create_order' => null, 'v3.refund_
 	} );
 }
 putenv( 'PHP_TAXCLOUD_CONNECT_TIMEOUT' );
+
+$origins = new Transport_Test_Client();
+$request = new TaxCloud\Request\GetLocations( 'test-login', 'test-connection' );
+$origin  = array( 'LocationID' => 'warehouse', 'Name' => 'Seattle', 'Address1' => '123 Main St', 'Address2' => '', 'City' => 'Seattle', 'State' => 'WA', 'Zip5' => '98101', 'Zip4' => '' );
+$origins->responses = array( 28, $ok + array( 'Locations' => array( $origin ) ) );
+$locations = $origins->fetch_locations( $request );
+SST_V3_Test::same( $origin, (array) $locations['warehouse'], 'Decode and validate the GetLocations response after retry.' );
+SST_V3_Test::same( $origins->sent[0]['body'], $origins->sent[1]['body'] );
+SST_V3_Test::same( array( 5, 5 ), array_column( $origins->sent, 'connect' ) );
+SST_V3_Test::true( $origins->sent[1]['timeout'] < $origins->sent[0]['timeout'] );
+SST_V3_Test::same( array( 'retrying', 'success' ), array_column( array_slice( SST_Logger::$events, -2 ), 'retry_outcome' ) );
+
+$origins->responses = array( 28, 28 );
+SST_V3_Test::error( $origins->fetch_locations( $request ), 'sst_origin_timeout' );
+SST_V3_Test::same( array(), $origins->responses );
+SST_V3_Test::same( array( 'retrying', 'fail-after-retry' ), array_column( array_slice( SST_Logger::$events, -2 ), 'retry_outcome' ) );
+
+$origins->responses = array( array( 'ResponseType' => 1, 'Messages' => array( 'Invalid apiLoginID and/or apiKey' ) ) );
+SST_V3_Test::error( $origins->fetch_locations( $request ), 'sst_origin_auth' );
+SST_V3_Test::same( 5, count( $origins->sent ), 'Do not retry credential rejections.' );
 
 $transient = new WP_Error( 'http_request_failed', 'cURL error 28: https://example.invalid/connections/test-connection' );
 foreach ( SST_V3_Fixtures::endpoints() as $name => $endpoint ) {

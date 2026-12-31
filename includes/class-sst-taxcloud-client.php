@@ -37,7 +37,8 @@ class SST_TaxCloud_Client extends TaxCloud\Client {
 		);
 
 		if ( is_wp_error( $result ) ) {
-			throw new RequestException( esc_html( $result->get_error_message() ) );
+			$error_data = $result->get_error_data();
+			throw new RequestException( esc_html( $result->get_error_message() ), (int) ( $error_data['errno'] ?? 0 ) );
 		}
 		return $result;
 	}
@@ -74,6 +75,10 @@ class SST_TaxCloud_Client extends TaxCloud\Client {
 			}
 		}
 
-		return new WP_Error( 'http_request_failed', __( 'TaxCloud is temporarily unavailable. Please try again later.', 'simple-sales-tax' ) );
+		return new WP_Error(
+			'http_request_failed',
+			__( 'TaxCloud is temporarily unavailable. Please try again later.', 'simple-sales-tax' ),
+			array( 'errno' => $info['errno'] ?? 0 )
+		);
 	}
 }
