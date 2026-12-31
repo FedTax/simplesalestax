@@ -69,10 +69,9 @@ class Exemptions extends RequestBase {
 			return $token;
 		}
 
-		$response = \wp_remote_post( $this->get_api_url(), array(
+		$response = HttpClient::request( __FUNCTION__, 'POST', $this->get_api_url(), array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => \wp_json_encode( $args ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_exemptions_error', 'Failed to create certificate: ' );
@@ -110,9 +109,8 @@ class Exemptions extends RequestBase {
 			$url = add_query_arg( $query_args, $url );
 		}
 
-		$response = wp_remote_get( $url, array(
+		$response = HttpClient::request( __FUNCTION__, 'GET', $url, array(
 			'headers' => $this->get_request_headers( $token ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_exemptions_error', 'Failed to retrieve certificates: ' );
@@ -195,9 +193,8 @@ class Exemptions extends RequestBase {
 
 		$url = $this->get_api_url() . '/' . rawurlencode( (string) $certificate_id );
 
-		$response = wp_remote_get( $url, array(
+		$response = HttpClient::request( __FUNCTION__, 'GET', $url, array(
 			'headers' => $this->get_request_headers( $token ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_exemptions_error', 'Failed to retrieve certificate: ' );
@@ -223,10 +220,8 @@ class Exemptions extends RequestBase {
 
 		$url = $this->get_api_url() . '/' . rawurlencode( (string) $certificate_id );
 
-		$response = wp_remote_request( $url, array(
-			'method'  => 'DELETE',
+		$response = HttpClient::request( __FUNCTION__, 'DELETE', $url, array(
 			'headers' => $this->get_request_headers( $token ),
-			'timeout' => 30,
 		) );
 
 		if ( is_wp_error( $response ) ) {
