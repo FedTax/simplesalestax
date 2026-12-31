@@ -62,9 +62,8 @@ class Utilities extends RequestBase {
 		}
 
 		$url = $this->get_api_base_url() . '/tax/connections/' . rawurlencode( (string) $connection_id ) . '/ping';
-		$response = \wp_remote_get( $url, array(
+		$response = HttpClient::request( __FUNCTION__, 'GET', $url, array(
 			'headers' => $this->get_request_headers( $token ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_ping_error', 'TaxCloud authentication failed: ' );
@@ -90,10 +89,9 @@ class Utilities extends RequestBase {
 			return $token;
 		}
 
-		$response = \wp_remote_post( $this->get_api_url( '/verify-address' ), array(
+		$response = HttpClient::request( __FUNCTION__, 'POST', $this->get_api_url( '/verify-address' ), array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => \wp_json_encode( $payload ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_verify_address_error', 'Failed to verify address: ' );
@@ -129,10 +127,9 @@ class Utilities extends RequestBase {
 			$payload['cursor'] = $cursor;
 		}
 
-		$response = \wp_remote_post( $this->get_api_url( '/tic/search' ), array(
+		$response = HttpClient::request( __FUNCTION__, 'POST', $this->get_api_url( '/tic/search' ), array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => \wp_json_encode( $payload ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_tic_search_error', 'TaxCloud API error: ' );

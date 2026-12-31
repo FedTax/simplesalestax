@@ -73,10 +73,9 @@ class Orders extends RequestBase {
 			$url = add_query_arg( 'addressAutocomplete', $args['addressAutocomplete'], $url );
 		}
 
-		$response = wp_remote_post( $url, array(
+		$response = HttpClient::request( __FUNCTION__, 'POST', $url, array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => wp_json_encode( $order ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_orders_error', 'Failed to create order: ' );
@@ -188,9 +187,8 @@ class Orders extends RequestBase {
 			$url = add_query_arg( 'expand', $expand, $url );
 		}
 
-		$response = wp_remote_get( $url, array(
+		$response = HttpClient::request( __FUNCTION__, 'GET', $url, array(
 			'headers' => $this->get_request_headers( $token ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_orders_error', 'Failed to retrieve order: ' );
@@ -220,11 +218,9 @@ class Orders extends RequestBase {
 			$payload['completedDate'] = $completed_date;
 		}
 
-		$response = wp_remote_request( $this->get_api_url( $order_id ), array(
-			'method'  => 'PATCH',
+		$response = HttpClient::request( __FUNCTION__, 'PATCH', $this->get_api_url( $order_id ), array(
 			'headers' => $this->get_request_headers( $token ),
 			'body'    => wp_json_encode( (object) $payload ),
-			'timeout' => 30,
 		) );
 
 		return $this->parse_json_response( $response, 'sst_v3_orders_error', 'Failed to update order: ' );
