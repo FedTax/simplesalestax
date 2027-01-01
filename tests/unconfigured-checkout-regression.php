@@ -126,6 +126,9 @@ class WC_Tax {
 }
 
 class WC_Order {
+	public function is_paid() { return false; }
+	public function get_date_paid() { return null; }
+	public function get_changes() { return array(); }
 	public $id = 101;
 	public $created_via = 'store-api';
 	public $meta = array();
@@ -260,7 +263,12 @@ $test_woocommerce = new class {
 		$this->session  = new QIT_Test_Session();
 		$this->cart     = new QIT_Test_Cart();
 		$this->customer = new class {
+			public function get_shipping_country() { return 'US'; }
+			public function get_shipping_address() { return '742 Evergreen Terrace'; }
+			public function get_shipping_address_2() { return ''; }
+			public function get_shipping_city() { return 'Springfield'; }
 			public function get_shipping_state() { return 'CO'; }
+			public function get_shipping_postcode() { return '94016'; }
 			public function get_billing_state() { return 'CO'; }
 		};
 		$cart           = $this->cart;

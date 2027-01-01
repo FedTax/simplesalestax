@@ -57,6 +57,26 @@ notes. These use a physical product and assert the outgoing tax destination,
 checkout result, persisted tax totals, verification metadata, and private notes.
 The scenarios run only in fixture mode; live mode never injects address errors.
 
+## Paid shipping destination review (INT-1911)
+
+Run `php tests/order-capture-regression.php` and
+`php tests/paid-shipping-destination-regression.php` for regular orders and
+renewals, including renewals whose packages were replaced by checkout. They cover
+V1 and V3 routing, save and capture guards, address restoration, private note
+retries, and legacy quote evidence. The API-version regression suite covers the
+Data Import guard and upload journal recovery. Run the complete set with
+`npm run test:regression`.
+
+The browser cases use a fixture TaxCloud connection and the WooCommerce check
+payment method. They cover classic and Blocks checkout, both order editors and
+authoritative storage modes, persistent warnings, REST restoration, and unchanged
+collected tax. Enable WooCommerce Subscriptions on the fixture site to run the
+two genuine renewal cases. Run just these four cases with:
+
+```sh
+npm run test:e2e -- --spec cypress/local/plugin-v3/plugin.cy.js --env paidShippingOnly=true
+```
+
 ## Everyday commands
 
 ```sh
@@ -79,7 +99,7 @@ Close the Cypress app before starting another plugin run.
 
 | Mode | Expected result | What it proves |
 | --- | --- | --- |
-| Default (fixture) | **65 passing**, zero failures | Real WooCommerce/plugin workflows, known positive tax, rejected requests and recovery; only TaxCloud HTTP responses are replaced |
+| Default (fixture) | **69 passing** with WooCommerce Subscriptions enabled, zero failures | Real WooCommerce/plugin workflows, known positive tax, rejected requests and recovery; only TaxCloud HTTP responses are replaced |
 | `--live` | **15 passing**, zero failures | The supported workflows authenticate and work against both configured TaxCloud connections |
 
 A successful headless run ends with **All specs passed!** and exit code **0**.

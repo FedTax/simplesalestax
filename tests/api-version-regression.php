@@ -107,6 +107,7 @@ namespace {
 			WC_Order::$refunds = array();
 			WC_Order::$date_completed = null;
 			WC_Order::$city = 'Raleigh';
+			WC_Order::$shipping_postcode = '27601';
 			WC_Order::$fee_price = 5;
 			WC_Order::$capture_items = null;
 			WC_Order::$shipping_tax = 0;
@@ -291,12 +292,22 @@ namespace {
 		public static function is_local_delivery( $method ) { return 'local_delivery' === $method; }
 	}
 	class WC_Order {
+		public function is_paid() { return $this->has_status( array( 'processing', 'completed' ) ); }
+		public function get_date_paid() { return null; }
+		public function get_changes() { return array(); }
 		public static $persisted_meta = array();
 		public static $fees = 1;
 		public static $status = 'completed';
 		public static $refunds = array();
 		public static $date_completed;
 		public static $city = 'Raleigh';
+		public static $shipping_postcode = '27601';
+		public function get_shipping_country() { return 'US'; }
+		public function get_shipping_state() { return 'NC'; }
+		public function get_shipping_city() { return 'Raleigh'; }
+		public function get_shipping_address_1() { return '1 Main St'; }
+		public function get_shipping_address_2() { return ''; }
+		public function get_shipping_postcode() { return self::$shipping_postcode; }
 		public static $fee_price = 5;
 		public static $capture_items;
 		public static $shipping_tax = 0;
@@ -314,7 +325,7 @@ namespace {
 		public function get_id() { return 42; }
 		public function get_customer_id() { return 42; }
 		public function get_type() { return 'shop_order'; }
-		public function has_status( $statuses ) { return in_array( self::$status, $statuses, true ); }
+		public function has_status( $statuses ) { return in_array( self::$status, (array) $statuses, true ); }
 		public function get_refunds() { return self::$refunds; }
 		public function get_data() {
 			return array( 'total' => self::$fee_price * self::$fees, 'date_completed' => self::$date_completed, 'billing' => array( 'city' => self::$city ) );
@@ -340,7 +351,7 @@ namespace {
 		public function get_currency() { return 'USD'; }
 		public function get_total_refunded() { return 0; }
 		public function get_remaining_refund_amount() { return 10; }
-		public function add_order_note( $message ) { $this->notes[] = $message; }
+		public function add_order_note( $message ) { $this->notes[] = $message; return count( $this->notes ); }
 		public function save() {}
 	}
 	class Routing_Fee_Item {
@@ -980,6 +991,44 @@ namespace {
 		Routing_Http::$body = array();
 		expect_same( true, $order->do_refund( new Routing_Fee_Refund() ), 'Existing Data Import refund succeeds in both settings' );
 		assert_route( 'v3', '', '/tax/connections/test-connection/orders/refunds/42_0', 'Existing Data Import refunds remain V3' );
+	}
+
+	// Both Data Import entry points share the post-lock guard, including a
+	// retry with an interrupted upload journal and a previously accepted POST.
+	foreach ( array( false, true ) as $retry ) {
+		Routing_Http::reset( 'v3' );
+		SST_Settings::set( 'data_mover', true );
+		Routing_Http::$import = true;
+		$shipping_package = $package;
+		$shipping_package['sst_shipping_ref'] = SST_Shipping_Destination::reference(
+			array( 'country' => 'US', 'state' => 'NC', 'city' => 'Raleigh', 'address' => '1 Main St', 'postcode' => '27601' )
+		);
+		$order = new Routing_Order( new WC_Order() );
+		$order->set_packages( array( $shipping_package ) );
+		$order->save_meta_data();
+		if ( $retry ) {
+			Routing_Http::$import_fault = 'lost';
+			expect_same( true, is_wp_error( $order->capture_data_import_manually() ), 'Fixture loses the original upload response' );
+			Routing_Http::$import_fault = '';
+		}
+		$journal = $order->get_meta( 'data_import_upload' );
+		Routing_Http::$v3 = array();
+		WC_Order::$shipping_postcode = '27602';
+		$error = $order->capture_data_import_manually();
+		expect_same( 'sst_shipping_review', $error->get_error_code(), 'Manual Data Import reports the shipping hold' );
+		expect_same( false, $order->do_capture(), 'Automatic Data Import also blocks mismatched saved packages' );
+		expect_same( array(), Routing_Http::$v3, 'Shipping review makes no Data Import requests' );
+		expect_same( $journal, $order->get_meta( 'data_import_upload' ), 'Shipping review leaves the upload journal unchanged' );
+		expect_same( 'pending', $order->get_shipping_review(), 'Data Import hold persists on reload' );
+		WC_Order::$shipping_postcode = '27601';
+		expect_same( true, $order->capture_data_import_manually(), 'Restoring the original destination permits normal Data Import recovery' );
+		expect_same( '', $order->get_shipping_review(), 'Data Import recovery clears the shipping hold' );
+		expect_same( $shipping_package['sst_shipping_ref'], $order->get_meta( 'shipping_reference' ), 'Metadata-only capture retains the shipping reference' );
+		$writes = array_filter( Routing_Http::$v3, static function ( $request ) { return 'POST' === $request[0] && false !== strpos( $request[1], '/orders' ); } );
+		expect_same( $retry ? 0 : 1, count( $writes ), 'Data Import never repeats a confirmed remote sale' );
+		foreach ( $writes as $request ) {
+			expect_same( false, strpos( $request[2]['body'], 'sst_shipping_ref' ), 'Data Import payload omits the internal reference' );
+		}
 	}
 
 	// An imported order must carry the certificate that explains its zero tax.

@@ -177,6 +177,7 @@ class Renewal_Test_Item {
 }
 
 class WC_Order {
+	public function get_changes() { return array(); }
 	public $id = 435569;
 	public $user_id = 51;
 	public $created_via = 'subscription';
@@ -752,6 +753,9 @@ $copied_meta = apply_filters( 'wc_subscriptions_renewal_order_data', array(
 	'_sst_shipping_address_verification' => array( 'status' => 'verified' ),
 	'_wootax_renewal_quote_hash'          => 'stale-parent-hash',
 	'_wootax_renewal_capture_hash'        => 'stale-parent-capture-hash',
+	'_wootax_shipping_reference'         => 'stale-parent-reference',
+	'_wootax_shipping_review'            => 'captured',
+	'_wootax_shipping_review_noted'      => 'captured',
 	'keep_me'                             => 'yes',
 ) );
 renewal_expect( array( 'keep_me' => 'yes' ), $copied_meta, 'Renewal metadata copy strips address verification and fingerprints' );
@@ -763,6 +767,8 @@ $one_time_order = renewal_fixture( $subscription, array() );
 $one_time_order->user_id = 29207;
 $no_ship_packages = apply_filters( 'wootax_order_packages_before_split', array(), $one_time_order );
 renewal_expect( 1, count( $no_ship_packages ), 'One-time-shipping renewal creates a no-ship package' );
+renewal_expect( 'independent', $no_ship_packages[0]['sst_shipping_ref'], 'One-time-shipping packages are independent of shipping edits' );
+renewal_expect( true, $no_ship_packages[0]['sst_uses_billing'], 'One-time-shipping packages still validate billing inputs' );
 renewal_expect( 29207, $no_ship_packages[0]['user']['ID'], 'No-ship renewal package preserves order customer ID over current user' );
 WC_Subscriptions_Product::$one_time_shipping = false;
 $GLOBALS['current_user_id'] = 0;

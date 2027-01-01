@@ -114,6 +114,7 @@ expect_same( array( 501, 503 ), reported_items( $order ), 'Mixed POS order repor
 
 $packages = ( new SST_Order( $order ) )->create_packages();
 expect_same( 2, count( $packages ), 'Virtual and physical packages both survive' );
+expect_same( array( 'independent', 'independent' ), array_column( $packages, 'sst_shipping_ref' ), 'All in-store POS packages use the fixed store destination' );
 expect_same( array_keys( $packages ), array_keys( ( new SST_Order( $order ) )->create_packages() ), 'Package identities remain stable across lookups' );
 
 // Multiple virtual lines stay together without replacing the physical lines.

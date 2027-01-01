@@ -112,6 +112,7 @@ namespace {
 		}
 	}
 	class Certificate_UI_Order {
+		public function get_shipping_review_message() { return ''; }
 		public $customer_id;
 		public $detail_reads = 0;
 		public function __construct( $customer_id ) { $this->customer_id = $customer_id; }

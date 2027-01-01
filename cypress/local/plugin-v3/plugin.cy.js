@@ -137,6 +137,12 @@ describe('WooCommerce TaxCloud V3 integration (local only)', () => {
     task('configure', { dataMover: false, blocks: false, failure: false, unconfigured: false, manualCaptureOnly: false, classicCaptureEditor: false });
   });
 
+  const shippingReviewTests = () => require('./paid-shipping-destination')({ task, records, login, getSite: () => site });
+  if (fixture && String(Cypress.env('paidShippingOnly')) === 'true') {
+    shippingReviewTests();
+    return;
+  }
+
   for (const classicCaptureEditor of fixture ? [false, true] : [false]) {
     it(`DEV-6610 captures an older order from the ${classicCaptureEditor ? 'classic' : 'default'} editor with automatic capture off`, () => {
       task('configure', { dataMover: true, manualCaptureOnly: true, classicCaptureEditor });
@@ -835,5 +841,6 @@ describe('WooCommerce TaxCloud V3 integration (local only)', () => {
     require('./certificate-access')({ task, records, login });
     require('./co-tax')(() => site);
     require('./address-verification')({ task, records, getSite: () => site });
+    shippingReviewTests();
   }
 });

@@ -495,7 +495,7 @@ class SST_Checkout extends SST_Abstract_Cart {
 	 * @since 5.5
 	 */
 	protected function get_base_packages() {
-		$packages = WC()->shipping->get_packages();
+		$packages = sst_mark_cart_shipping_packages( WC()->shipping->get_packages() );
 
 		// Debug Logging
 		if ( empty( $packages ) ) {
@@ -584,7 +584,9 @@ class SST_Checkout extends SST_Abstract_Cart {
 					continue;
 				}
 
-				$raw_packages[ $key ]['destination'] = array(
+				$raw_packages[ $key ]['sst_shipping_ref'] = SST_Shipping_Destination::INDEPENDENT;
+				unset( $raw_packages[ $key ]['sst_uses_billing'] );
+				$raw_packages[ $key ]['destination']      = array(
 					'country'   => 'US',
 					'address'   => $pickup_address->getAddress1(),
 					'address_2' => $pickup_address->getAddress2(),
@@ -1110,8 +1112,11 @@ class SST_Checkout extends SST_Abstract_Cart {
 			}
 		}
 
+		if ( false === $order->set_packages( $packages ) ) {
+			$order->save();
+			return;
+		}
 		$order->set_certificate_id( $certificate_id );
-		$order->set_packages( $packages );
 
 		// Rebuild Store API lines only when TaxCloud calculates taxes. In Data
 		// Import, the order may already have taxes that are absent from the cart rates.

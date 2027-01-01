@@ -12,6 +12,7 @@ $mode = 'realtime';
 $calculations = 0;
 $wp = (object) array( 'query_vars' => array() );
 
+function wp_json_encode( $value ) { return json_encode( $value ); }
 function add_filter( $hook, $callback, $priority = 10, $accepted = 1 ) {
 	global $filters;
 	$filters[ $hook ][ $priority ][] = array( $callback, $accepted );

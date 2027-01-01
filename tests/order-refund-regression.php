@@ -23,6 +23,11 @@ class SST_Logger {
 	public static function order_log() {}
 }
 class WC_Order {
+	public function is_paid() { return false; }
+	public function get_date_paid() { return null; }
+	public function has_status( $status ) { return false; }
+	public function get_changes() { return array(); }
+	public function get_refunds() { return array(); }
 	public $meta = array();
 	public $refunded = 0;
 	public $notes = array();
@@ -134,13 +139,14 @@ $sst->calculate_taxes();
 expect_same( 1, $sst->resets, 'Uncaptured order still calculates taxes' );
 expect_same( 1, $sst->lookups, 'Uncaptured order still performs lookup' );
 
-// A shipping-only refund sends a fractional quantity of the original shipping
+// A shipping-only refund during review sends a fractional quantity of the original shipping
 // line. TaxCloud computes the returned tax from that captured line.
 $order = new WC_Order();
 $order->refunded = 26.69;
 $sst = new Refund_Test_Order( $order );
 $sst->update_meta( 'status', 'captured' );
 $sst->set_packages( $packages );
+$sst->update_meta( 'shipping_review', 'captured' );
 $items = new WC_Order_Refund();
 expect_same( true, $sst->do_refund( $items ), 'Shipping refund succeeds' );
 expect_same( 1, count( $refund_api->requests ), 'One return sent' );

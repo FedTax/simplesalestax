@@ -20,6 +20,9 @@ class WC_Cache_Helper {
 	public static function get_transient_version( $key ) { return 'test-version'; }
 }
 class WC_Order {
+	public function is_paid() { return false; }
+	public function get_date_paid() { return null; }
+	public function get_changes() { return array(); }
 	public $meta = array();
 	public function get_id() { return 123; }
 	public function update_meta_data( $key, $value ) { $this->meta[ $key ] = $value; }

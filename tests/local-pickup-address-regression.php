@@ -6,6 +6,7 @@ define( 'ABSPATH', __DIR__ . '/' );
 $test_filters = array();
 $test_settings = array();
 
+function wp_json_encode( $value ) { return json_encode( $value ); }
 function apply_filters( $hook, $value, ...$args ) {
 	global $test_filters;
 	return isset( $test_filters[ $hook ] ) ? $test_filters[ $hook ]( $value, ...$args ) : $value;
@@ -107,6 +108,7 @@ $test_filters['wootax_add_fees'] = function () { return false; };
 foreach ( array( new Local_Pickup_Test_Checkout(), new Local_Pickup_Test_Order() ) as $subject ) {
 	$label = get_class( $subject );
 	$package = raw_package( $customer_destination );
+	$package['sst_shipping_ref'] = SST_Shipping_Destination::reference( $customer_destination );
 	$subject->test_packages = array( 7 => $package );
 	$test_woocommerce->session->chosen_shipping_methods = array( 7 => 'local_pickup:3' );
 	if ( $subject instanceof Local_Pickup_Test_Order ) {
@@ -141,6 +143,7 @@ foreach ( array( new Local_Pickup_Test_Checkout(), new Local_Pickup_Test_Order()
 		return null;
 	};
 	expect_same( $customer_destination, $subject->packages()[0]['destination'], "$label: null pickup filter retains destination" );
+	expect_same( $package['sst_shipping_ref'], $subject->packages()[0]['sst_shipping_ref'], "$label: pickup without a location uses the original customer reference" );
 
 	$test_settings = array();
 	$test_filters['wootax_pickup_address'] = function ( $address ) use ( $custom_address ) {
@@ -148,6 +151,7 @@ foreach ( array( new Local_Pickup_Test_Checkout(), new Local_Pickup_Test_Order()
 		return $custom_address;
 	};
 	expect_same( $pickup_destination, $subject->packages()[0]['destination'], "$label: custom pickup overrides destination" );
+	expect_same( 'independent', $subject->packages()[0]['sst_shipping_ref'], "$label: configured pickup is independent of customer shipping" );
 
 	$test_filters['wootax_pickup_address'] = function () {
 		throw new RuntimeException( 'Pickup filter should not run for delivery or when pickup base tax is disabled' );

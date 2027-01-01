@@ -62,6 +62,9 @@ class SST_Order extends SST_Abstract_Cart {
 	/** @var bool Replace copied rates when a renewal item receives a TaxCloud quote. */
 	private $replace_copied_taxes;
 
+	/** @var bool[] Orders currently adding a shipping review note in this request. */
+	private static $noting_shipping_review = array();
+
 	/**
 	 * Constructor.
 	 *
@@ -94,6 +97,10 @@ class SST_Order extends SST_Abstract_Cart {
 		// when an order is edited or its totals are recalculated.
 		if ( 'pending' !== $this->get_taxcloud_status() || 0 < $this->order->get_total_refunded() ) {
 			return true;
+		}
+
+		if ( $this->check_shipping_review() ) {
+			return false;
 		}
 
 		$result = parent::calculate_taxes();
@@ -213,7 +220,7 @@ class SST_Order extends SST_Abstract_Cart {
 		$capture_hash = $paid_capture ? (string) $this->get_meta( 'renewal_capture_hash' ) : '';
 		$saved_hash   = '' !== $capture_hash ? $capture_hash : (string) $this->get_meta( 'renewal_quote_hash' );
 		if ( '' !== $saved_hash ) {
-			$current_hash = $this->get_renewal_order_fingerprint( '' !== $capture_hash );
+			$current_hash = $this->get_renewal_order_fingerprint( '' !== $capture_hash, 0 === strpos( $capture_hash, 'v1:' ) );
 			if ( '' !== $current_hash && ! hash_equals( $saved_hash, $current_hash ) ) {
 				return false;
 			}
@@ -253,10 +260,11 @@ class SST_Order extends SST_Abstract_Cart {
 	 * Detects post-quote price, quantity, shipping, fee, address, or exemption mutations
 	 * even when tax remains $0 or the caller invokes calculate_totals( false ).
 	 *
-	 * @param bool $paid_capture Whether to omit inputs that can change without affecting the paid sale.
+	 * @param bool $paid_capture       Whether to omit inputs that can change without affecting the paid sale.
+	 * @param bool $canonical_shipping Use the versioned shipping policy for new paid hashes.
 	 * @return string Empty string when order items cannot be inspected.
 	 */
-	private function get_renewal_order_fingerprint( $paid_capture = false ) {
+	private function get_renewal_order_fingerprint( $paid_capture = false, $canonical_shipping = true ) {
 		if ( ! method_exists( $this->order, 'get_items' ) ) {
 			return '';
 		}
@@ -325,7 +333,18 @@ class SST_Order extends SST_Abstract_Cart {
 			$addresses[ $method ] = method_exists( $this->order, $method ) ? (string) $this->order->{$method}() : '';
 		}
 
-		if ( $this->should_include_billing_in_renewal_fingerprint( $addresses ) ) {
+		$include_billing = $this->should_include_billing_in_renewal_fingerprint( $addresses );
+		if ( $paid_capture && $canonical_shipping ) {
+			$packages   = $this->get_packages();
+			$references = array_filter( array_column( $packages, 'sst_shipping_ref' ), static function ( $reference ) {
+				return SST_Shipping_Destination::INDEPENDENT === $reference || SST_Shipping_Destination::is_reference( $reference );
+			} );
+			if ( $references && count( $packages ) === count( $references ) ) {
+				$include_billing = in_array( true, array_column( $packages, 'sst_uses_billing' ), true );
+			}
+		}
+
+		if ( $include_billing ) {
 			$billing_methods = array(
 				'get_billing_country',
 				'get_billing_address_1',
@@ -351,7 +370,18 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 		}
 
-		return md5(
+		$version = '';
+		if ( $paid_capture && $canonical_shipping ) {
+			foreach ( SST_Shipping_Destination::FIELDS as $field ) {
+				unset( $addresses[ 'get_shipping_' . $field ] );
+			}
+			if ( SST_Shipping_Destination::INDEPENDENT !== $this->get_meta( 'shipping_reference' ) ) {
+				$addresses['shipping'] = SST_Shipping_Destination::normalize( $this->get_shipping_destination() );
+			}
+			$version = 'v1:';
+		}
+
+		return $version . md5(
 			wp_json_encode(
 				array(
 					'items'     => $items,
@@ -464,12 +494,36 @@ class SST_Order extends SST_Abstract_Cart {
 	 * Set saved packages for this order.
 	 *
 	 * @param array $packages Packages to save for order (default: array()).
+	 * @return void|false False when replacing the saved quote would bypass a shipping review.
 	 *
 	 * @since 5.0
 	 */
 	public function set_packages( $packages = array() ) {
 		if ( ! is_array( $packages ) ) {
 			$packages = array();
+		}
+
+		$paid      = $this->order->is_paid() || $this->order->get_date_paid();
+		$reference = SST_Shipping_Destination::package_reference( $packages );
+		$status    = $this->get_taxcloud_status();
+		$review    = $this->get_shipping_review();
+		if ( ! $paid && 'pending' === $status && '' === $review && $this->order->get_id()
+			&& array_intersect_key( $this->order->get_changes(), array( 'status' => true, 'date_paid' => true ) )
+		) {
+			// A gateway or administrator can change the paid status during the
+			// same save. That does not make the previous quote replaceable.
+			$paid = $this->was_paid( $this->get_original_shipping_order_data() );
+		}
+
+		if ( $paid || 'pending' !== $status || '' !== $review ) {
+			if ( $this->check_shipping_review( false, $packages ) ) {
+				return false;
+			}
+			// A first lookup (for example FooSales) can supply a reference even
+			// after payment. An existing reference always belongs to the original quote.
+			$this->remember_shipping_reference( $reference );
+		} else {
+			$this->set_shipping_meta( 'shipping_reference', $reference );
 		}
 
 		$this->update_meta( 'packages', $packages );
@@ -480,6 +534,195 @@ class SST_Order extends SST_Abstract_Cart {
 			if ( '' !== (string) $this->get_meta( $key ) ) {
 				$this->update_meta( $key, '' );
 			}
+		}
+	}
+
+	/** Read the raw customer shipping fields, including edits pending in WooCommerce CRUD. */
+	private function get_shipping_destination() {
+		$address = array();
+		foreach ( SST_Shipping_Destination::FIELDS as $field ) {
+			$address[ $field ] = $this->order->{'get_shipping_' . $field}( 'edit' );
+		}
+		return $address;
+	}
+
+	/** @return string Empty, pending, or captured. */
+	public function get_shipping_review() {
+		return (string) $this->get_meta( 'shipping_review', true, 'edit' );
+	}
+
+	/** The same order-specific message is used on the editor and the private note. */
+	public function get_shipping_review_message() {
+		switch ( $this->get_shipping_review() ) {
+			case 'pending':
+				return __( 'TaxCloud capture is on hold. The shipping destination changed after tax was calculated. Compare the collected tax with the new destination and reconcile the order before reporting it.', 'simple-sales-tax' );
+			case 'captured':
+				return __( 'The shipping destination changed after TaxCloud capture. The TaxCloud transaction still reflects the original destination. Review the collected tax and reconcile the transaction in TaxCloud.', 'simple-sales-tax' );
+			default:
+				return '';
+		}
+	}
+
+	/** Only write changed metadata. A resolved review leaves the historical notes intact. */
+	private function set_shipping_meta( $key, $value ) {
+		if ( $value === $this->get_meta( $key, true, 'edit' ) ) {
+			return false;
+		}
+		if ( '' === $value ) {
+			$this->order->delete_meta_data( self::$prefix . $key );
+		} else {
+			$this->update_meta( $key, $value );
+		}
+		return true;
+	}
+
+	private function remember_shipping_reference( $reference ) {
+		return '' !== $reference && '' === $this->get_meta( 'shipping_reference', true, 'edit' )
+			&& $this->set_shipping_meta( 'shipping_reference', $reference );
+	}
+
+	/**
+	 * Read a pre-edit order for legacy quotes. Old WooCommerce versions do not
+	 * expose the unchanged data on a dirty order object, so read a clean copy.
+	 */
+	private function get_original_shipping_order_data() {
+		if ( method_exists( $this->order, 'get_base_data' ) ) {
+			return $this->order->get_base_data();
+		}
+		$original = new WC_Order( $this->order->get_id() );
+		return $original->get_data();
+	}
+
+	/** Check payment evidence on the persisted side of an order edit. */
+	private function was_paid( $original ) {
+		return ! empty( $original['date_paid'] ) || in_array( $original['status'] ?? '', wc_get_is_paid_statuses(), true );
+	}
+
+	/** Old packages have no provenance. Only infer shipping for ordinary shipped orders. */
+	private function has_legacy_shipping_method() {
+		foreach ( $this->order->get_shipping_methods() as $method ) {
+			if ( ! SST_Shipping::is_local_pickup( array( $method->get_method_id() ) ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Compare the frozen reference and every known package reference with the
+	 * current address. Unknown or incomplete evidence cannot release a hold.
+	 */
+	private function shipping_destination_decision( $original, $quoted, $current ) {
+		if ( SST_Shipping_Destination::CONFLICT === $original || SST_Shipping_Destination::CONFLICT === $quoted ) {
+			return 'mismatch';
+		}
+		foreach ( array( $original, $quoted ) as $reference ) {
+			if ( SST_Shipping_Destination::is_reference( $reference ) && $reference !== $current ) {
+				return 'mismatch';
+			}
+		}
+		if ( SST_Shipping_Destination::is_reference( $original ) ) {
+			return 'match';
+		}
+		if ( SST_Shipping_Destination::INDEPENDENT === $original || SST_Shipping_Destination::INDEPENDENT === $quoted ) {
+			return 'independent';
+		}
+		return 'unknown';
+	}
+
+	/**
+	 * Assess a paid order locally. The before-save path stages metadata on the
+	 * WC object. Direct capture persists its own changes before returning.
+	 *
+	 * @param bool       $persist  Save metadata and add an outstanding private note now.
+	 * @param array|null $proposed Additional packages to check before replacement or dispatch.
+	 * @return bool Whether the sale needs reconciliation.
+	 */
+	public function check_shipping_review( $persist = false, $proposed = null ) {
+		$review     = $this->get_shipping_review();
+		$status     = $this->get_taxcloud_status();
+		$captured   = in_array( $status, array( 'captured', 'partially_refunded' ), true );
+		$reviewable = 'refunded' !== $status && ! $this->order->has_status( 'refunded' )
+			&& ( $captured || ! $this->order->get_refunds() );
+		if ( ! $reviewable && '' === $review ) {
+			return false;
+		}
+
+		$paid          = $this->order->is_paid() || $this->order->get_date_paid();
+		$changes       = $this->order->get_changes();
+		$shipping_edit = isset( $changes['shipping'] ) && $this->order->get_id();
+		$previous      = null;
+		if ( ! $paid && ! $captured && '' === $review ) {
+			if ( ! $this->order->get_id() || ! array_intersect_key( $changes, array( 'shipping' => true, 'status' => true, 'date_paid' => true ) ) ) {
+				return false;
+			}
+			$previous = $this->get_original_shipping_order_data();
+			if ( ! $this->was_paid( $previous ) ) {
+				return false;
+			}
+		}
+
+		$saved        = $this->get_packages();
+		$upload       = json_decode( (string) $this->get_meta( 'data_import_upload' ), true );
+		$evidence     = array_merge( $saved, (array) ( $upload['packages'] ?? array() ) );
+		$original     = (string) $this->get_meta( 'shipping_reference', true, 'edit' );
+		$quoted       = SST_Shipping_Destination::package_reference( $evidence );
+		$replacement  = SST_Shipping_Destination::package_reference( $proposed ?? array() );
+		$original     = '' !== $original ? $original : $quoted;
+		$legacy_prior = '';
+		if ( '' === $original && $shipping_edit && ( $evidence || $captured ) && $this->has_legacy_shipping_method() ) {
+			$previous = $previous ?? $this->get_original_shipping_order_data();
+			if ( ( $captured || $this->was_paid( $previous ) ) && ! empty( $previous['shipping']['country'] ) ) {
+				$legacy_prior = SST_Shipping_Destination::reference( $previous['shipping'] );
+			}
+		}
+		$current = ( $original || $replacement || $legacy_prior ) ? SST_Shipping_Destination::reference( $this->get_shipping_destination() ) : '';
+		if ( '' !== $legacy_prior && $legacy_prior !== $current ) {
+			$original = $legacy_prior;
+		}
+
+		$decision = $this->shipping_destination_decision( $original, $quoted, $current );
+		if ( '' !== $replacement && 'mismatch' === $this->shipping_destination_decision( $original, $replacement, $current ) ) {
+			$decision = 'mismatch';
+		}
+
+		$changed = $this->remember_shipping_reference( $original );
+		if ( $reviewable && 'mismatch' === $decision ) {
+			$review  = $captured ? 'captured' : 'pending';
+			$changed = $this->set_shipping_meta( 'shipping_review', $review ) || $changed;
+		} elseif ( 'match' === $decision && '' !== $review ) {
+			$changed = $this->set_shipping_meta( 'shipping_review', '' ) || $changed;
+			$changed = $this->set_shipping_meta( 'shipping_review_noted', '' ) || $changed;
+			$review  = '';
+		}
+
+		if ( $persist ) {
+			if ( $changed || '' !== $review ) {
+				$this->order->save_meta_data();
+			}
+			$this->add_shipping_review_note();
+		}
+		return '' !== $review;
+	}
+
+	/** Add a private note after persistence. A failed note remains eligible for retry. */
+	public function add_shipping_review_note() {
+		$id     = $this->order->get_id();
+		$review = $this->get_shipping_review();
+		if ( ! $id || '' === $review || isset( self::$noting_shipping_review[ $id ] )
+			|| $review === $this->get_meta( 'shipping_review_noted', true, 'edit' )
+		) {
+			return;
+		}
+
+		self::$noting_shipping_review[ $id ] = true;
+		try {
+			if ( $this->order->add_order_note( $this->get_shipping_review_message(), false ) ) {
+				$this->set_shipping_meta( 'shipping_review_noted', $review );
+				$this->order->save_meta_data();
+			}
+		} finally {
+			unset( self::$noting_shipping_review[ $id ] );
 		}
 	}
 
@@ -602,11 +845,14 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		if ( ! empty( $virtual_items ) ) {
+			$destination = sst_get_virtual_package_destination( $this->get_billing_address(), $this->get_shipping_address(), $reference );
 			return sst_create_package(
 				array(
-					'contents'    => $virtual_items,
-					'destination' => sst_get_virtual_package_destination( $this->get_billing_address(), $this->get_shipping_address() ),
-					'user'        => array(
+					'contents'         => $virtual_items,
+					'destination'      => $destination,
+					'sst_shipping_ref' => $reference,
+					'sst_uses_billing' => SST_Shipping_Destination::INDEPENDENT === $reference,
+					'user'            => array(
 						'ID' => $this->order->get_user_id(),
 					),
 				)
@@ -649,7 +895,9 @@ class SST_Order extends SST_Abstract_Cart {
 
 				// Keep the customer destination when no pickup address is available.
 				if ( ! is_null( $pickup_address ) ) {
-					$raw_packages[ $key ]['destination'] = array(
+					$raw_packages[ $key ]['sst_shipping_ref'] = SST_Shipping_Destination::INDEPENDENT;
+					unset( $raw_packages[ $key ]['sst_uses_billing'] );
+					$raw_packages[ $key ]['destination']      = array(
 						'country'   => 'US',
 						'address'   => $pickup_address->getAddress1(),
 						'address_2' => $pickup_address->getAddress2(),
@@ -661,7 +909,8 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 
 			if ( ! isset( $raw_packages[ $key ]['destination'] ) ) {
-				$raw_packages[ $key ]['destination'] = $this->get_shipping_address();
+				$raw_packages[ $key ]['destination']      = $this->get_shipping_address();
+				$raw_packages[ $key ]['sst_shipping_ref'] = SST_Shipping_Destination::reference( $raw_packages[ $key ]['destination'] );
 			}
 		}
 
@@ -1085,7 +1334,7 @@ class SST_Order extends SST_Abstract_Cart {
 			if ( is_wp_error( $result ) ) {
 				$detail = $this->safe_api_detail( $result->get_error_message() );
 				SST_Logger::order_log( $detail, $order->get_id() );
-				if ( 'sst_capture_unavailable' !== $result->get_error_code() ) {
+				if ( ! in_array( $result->get_error_code(), array( 'sst_capture_unavailable', 'sst_shipping_review' ), true ) ) {
 					$this->handle_error( sprintf( 'TaxCloud capture #%d: %s', $order->get_id(), $detail ) );
 				}
 				return false;
@@ -1125,6 +1374,10 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		$taxcloud_status = $this->get_taxcloud_status();
+		$packages        = $this->get_packages();
+		if ( $this->check_shipping_review( true, $packages ) ) {
+			return false;
+		}
 		if ( 'captured' === $taxcloud_status ) {
 			SST_Logger::order_log( __( 'Order already captured.', 'simple-sales-tax' ), $order->get_id() );
 			if ( 'completed' === SST_Settings::get_capture_trigger() ) {
@@ -1152,7 +1405,6 @@ class SST_Order extends SST_Abstract_Cart {
 			return false;
 		}
 
-		$packages = $this->get_packages();
 		if (
 			function_exists( 'wcs_order_contains_renewal' )
 			&& wcs_order_contains_renewal( $order )
@@ -1167,6 +1419,9 @@ class SST_Order extends SST_Abstract_Cart {
 		if ( 'pending' === $taxcloud_status && ! $this->has_capturable_packages( $packages ) ) {
 			SST_Logger::order_log( __( 'No capturable packages found. Rebuilding packages before capture.', 'simple-sales-tax' ), $order->get_id() );
 			$packages = $this->do_lookup();
+			if ( $this->check_shipping_review( true, $packages ) ) {
+				return false;
+			}
 		}
 
 		if ( ! $this->has_capturable_packages( $packages ) ) {
@@ -1188,8 +1443,12 @@ class SST_Order extends SST_Abstract_Cart {
 		 * @param array    $packages Saved or freshly rebuilt lookup packages.
 		 */
 		do_action( 'sst_before_order_capture', $order, $packages );
+		if ( $this->check_shipping_review( true, $packages ) ) {
+			return false;
+		}
 
 		// Capture with the API that created the saved lookup package.
+		$this->remember_shipping_reference( SST_Shipping_Destination::package_reference( $packages ) );
 		$api_version = $this->get_packages_api_version( $packages );
 		SST_Logger::order_log(
 			__( 'Capturing order packages:', 'simple-sales-tax' ),
@@ -1822,7 +2081,7 @@ class SST_Order extends SST_Abstract_Cart {
 	 * @return bool Whether this order can be uploaded under the current settings.
 	 */
 	public function can_capture_data_import_order() {
-		return $this->is_data_import_capture_candidate() && $this->is_integration_active();
+		return ! $this->get_shipping_review() && $this->is_data_import_capture_candidate() && $this->is_integration_active();
 	}
 
 	/**
@@ -1866,6 +2125,10 @@ class SST_Order extends SST_Abstract_Cart {
 			}
 			if ( ! apply_filters( 'sst_should_capture_order', true, $this->order, $this ) ) {
 				return new WP_Error( 'sst_capture_unavailable', __( 'TaxCloud capture was skipped by a store customization.', 'simple-sales-tax' ) );
+			}
+
+			if ( $this->check_shipping_review( true ) ) {
+				return new WP_Error( 'sst_shipping_review', $this->get_shipping_review_message() );
 			}
 
 			return $this->upload_data_import_order();
@@ -2087,6 +2350,10 @@ class SST_Order extends SST_Abstract_Cart {
 			return $invalid;
 		}
 
+		if ( $this->check_shipping_review( true, $packages ) ) {
+			return new WP_Error( 'sst_shipping_review', $this->get_shipping_review_message() );
+		}
+
 		// Count product occurrences rather than comparing WooCommerce item IDs
 		// to cart keys. Check shipping and fees too, so a dropped package fails.
 		$items = $this->order->get_items( array( 'line_item', 'shipping', 'fee' ) );
@@ -2241,6 +2508,7 @@ class SST_Order extends SST_Abstract_Cart {
 		}
 
 		$this->set_packages( $upload['packages'] );
+		$this->remember_shipping_reference( SST_Shipping_Destination::package_reference( $upload['packages'] ) );
 		$this->update_meta( 'status', 'captured' );
 		$this->order->save_meta_data();
 

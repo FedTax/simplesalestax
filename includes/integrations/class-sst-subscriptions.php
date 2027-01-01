@@ -92,7 +92,10 @@ class SST_Subscriptions {
 			$data['_sst_shipping_address_verification'],
 			$data['_sst_shipping_address_verification_notes'],
 			$data['_wootax_renewal_quote_hash'],
-			$data['_wootax_renewal_capture_hash']
+			$data['_wootax_renewal_capture_hash'],
+			$data['_wootax_shipping_reference'],
+			$data['_wootax_shipping_review'],
+			$data['_wootax_shipping_review_noted']
 		);
 		return $data;
 	}
@@ -480,6 +483,8 @@ class SST_Subscriptions {
 					'user'        => array(
 						'ID' => get_current_user_id(),
 					),
+					'sst_shipping_ref' => SST_Shipping_Destination::INDEPENDENT,
+					'sst_uses_billing'  => true,
 					'destination' => array(
 						'address'   => WC()->customer->get_billing_address(),
 						'address_2' => WC()->customer->get_billing_address_2(),
@@ -530,6 +535,8 @@ class SST_Subscriptions {
 					'user'        => array(
 						'ID' => $order->get_user_id(),
 					),
+					'sst_shipping_ref' => SST_Shipping_Destination::INDEPENDENT,
+					'sst_uses_billing'  => true,
 					'destination' => array(
 						'address'   => $order->get_billing_address_1(),
 						'address_2' => $order->get_billing_address_2(),

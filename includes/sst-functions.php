@@ -170,7 +170,24 @@ function sst_create_virtual_cart_package( $items ) {
 		'postcode'  => WC()->customer->get_billing_postcode(),
 	);
 
-	$shipping_address = array(
+	$destination = sst_get_virtual_package_destination( $billing_address, sst_get_cart_shipping_address(), $shipping_reference );
+
+	return sst_create_package(
+		array(
+			'contents'         => $items,
+			'destination'      => $destination,
+			'sst_shipping_ref' => $shipping_reference,
+			'sst_uses_billing' => SST_Shipping_Destination::INDEPENDENT === $shipping_reference,
+			'user'            => array(
+				'ID' => get_current_user_id(),
+			),
+		)
+	);
+}
+
+/** Get the same customer shipping fields WooCommerce uses to build cart packages. */
+function sst_get_cart_shipping_address() {
+	return array(
 		'country'   => WC()->customer->get_shipping_country(),
 		'address'   => WC()->customer->get_shipping_address(),
 		'address_2' => WC()->customer->get_shipping_address_2(),
@@ -178,30 +195,44 @@ function sst_create_virtual_cart_package( $items ) {
 		'state'     => WC()->customer->get_shipping_state(),
 		'postcode'  => WC()->customer->get_shipping_postcode(),
 	);
+}
 
-	return sst_create_package(
-		array(
-			'contents'    => $items,
-			'destination' => sst_get_virtual_package_destination( $billing_address, $shipping_address ),
-			'user'        => array(
-				'ID' => get_current_user_id(),
-			),
-		)
-	);
+/** Identify ordinary WooCommerce shipping packages while allowing custom destinations. */
+function sst_mark_cart_shipping_packages( $packages ) {
+	if ( ! $packages ) {
+		return $packages;
+	}
+	$reference = SST_Shipping_Destination::reference( sst_get_cart_shipping_address() );
+	if ( '' === $reference ) {
+		return $packages;
+	}
+
+	foreach ( $packages as &$package ) {
+		if ( ! isset( $package['sst_shipping_ref'] ) && ! empty( $package['destination'] )
+			&& $reference === SST_Shipping_Destination::reference( $package['destination'] )
+		) {
+			$package['sst_shipping_ref'] = $reference;
+		}
+	}
+	unset( $package );
+	return $packages;
 }
 
 /**
  * Choose a destination for a package containing only items that do not ship.
  *
- * @param array $billing_address  Customer billing address.
- * @param array $shipping_address Customer shipping address.
+ * @param array  $billing_address     Customer billing address.
+ * @param array  $shipping_address    Customer shipping address.
+ * @param string $shipping_reference Destination reference for the selected address.
  * @return array
  */
-function sst_get_virtual_package_destination( $billing_address, $shipping_address ) {
+function sst_get_virtual_package_destination( $billing_address, $shipping_address, &$shipping_reference = null ) {
 	if ( 'yes' === SST_Settings::get( 'disable_virtual_split' ) && ! empty( $shipping_address['country'] ) && ! empty( $shipping_address['state'] ) ) {
+		$shipping_reference = SST_Shipping_Destination::reference( $shipping_address );
 		return $shipping_address;
 	}
 
+	$shipping_reference = SST_Shipping_Destination::INDEPENDENT;
 	return $billing_address;
 }
 
@@ -388,6 +419,10 @@ function sst_order_calculate_taxes( $order ) {
 	$renewal = function_exists( 'wcs_order_contains_renewal' ) && wcs_order_contains_renewal( $order );
 	$_order  = new SST_Order( $order, $renewal );
 
+	if ( $_order->check_shipping_review() ) {
+		return new WP_Error( 'sst_shipping_review', $_order->get_shipping_review_message() );
+	}
+
 	try {
 		if ( $renewal && 'pending' === $_order->get_taxcloud_status() && ! $order->get_refunds() ) {
 			if ( $order->is_paid() || $order->get_date_paid() ) {
@@ -528,7 +563,10 @@ function sst_render_tax_meta_box( $order ) {
 		);
 	}
 
-	$capture_candidate = sst_integration_mode() === 'data_mover'
+	$shipping_review = $order->get_id() && current_user_can( 'edit_shop_order', $order->get_id() )
+		? $order->get_shipping_review_message()
+		: '';
+	$capture_candidate = '' === $shipping_review && sst_integration_mode() === 'data_mover'
 		&& $order->get_id()
 		&& current_user_can( 'manage_woocommerce' )
 		&& current_user_can( 'edit_shop_order', $order->get_id() )
@@ -538,6 +576,7 @@ function sst_render_tax_meta_box( $order ) {
 		array(
 			'status'                  => $status,
 			'order_id'                => $order->get_id(),
+			'shipping_review'         => $shipping_review,
 			'can_manage_certificates' => $can_manage,
 			'capture_candidate'       => $capture_candidate,
 			'capture_enabled'         => $capture_candidate && $order->can_capture_data_import_order(),
