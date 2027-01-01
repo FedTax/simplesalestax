@@ -27,6 +27,9 @@ namespace {
 		foreach ( $GLOBALS['copy_filters'][ $hook ] ?? array() as $callback ) {
 			$value = $callback( $value );
 		}
+		if ( 'wootax_cart_packages_before_split' === $hook && isset( $GLOBALS['replace_cart_destination'] ) ) {
+			return ( $GLOBALS['replace_cart_destination'] )( $value );
+		}
 		return 'wootax_add_fees' === $hook ? false : $value;
 	}
 	function sst_storefront_active() { return false; }
@@ -263,6 +266,14 @@ namespace {
 	$quote['sst_shipping_ref'] = SST_Shipping_Destination::INDEPENDENT;
 	$key = $hash_method->invoke( $checkout, $quote );
 	same( false, $checkout->cached_quote( $key ), 'Identical verified destination with a different source has a different cache entry' );
+	$GLOBALS['replace_cart_destination'] = static function ( $packages ) {
+		$packages[0]['destination']['address_1'] = '2 Vendor Shipping Drive';
+		return $packages;
+	};
+	list( $custom_package ) = $checkout->packages();
+	unset( $GLOBALS['replace_cart_destination'] );
+	same( false, isset( $custom_package['sst_shipping_ref'] ), 'A third-party destination replacement drops the original shipping provenance before verification' );
+	same( $raw_reference, $checkout->raw[0]['sst_shipping_ref'], 'Filtering a package leaves the original cart reference intact' );
 	$mode = 422;
 	$transients = array();
 	$blocked = false;

@@ -86,7 +86,7 @@ function wc_round_tax_total( $value, $precision = null ) { return round( (float)
 function sst_get_shipping_tic() { return 11010; }
 function sst_format_order_items( $items = array() ) { return WC_Subscriptions_Product::$one_time_shipping ? $items : array(); }
 function sst_create_package( $package = array() ) { return $package; }
-function wcs_order_contains_renewal() { return true; }
+function wcs_order_contains_renewal( $order = null ) { return $order->contains_renewal ?? true; }
 function wcs_get_subscription( $id ) { return $GLOBALS['test_subscriptions'][ $id ] ?? null; }
 function WC() { return $GLOBALS['mock_wc'] ?? null; }
 function TaxCloud() { return new Renewal_Test_Lookup(); }
@@ -124,6 +124,7 @@ class WC_Subscriptions_Cart {
 }
 class WC_Subscriptions_Product {
 	public static $one_time_shipping = false;
+	public static function get_trial_length() { return 0; }
 	public static function needs_one_time_shipping() { return self::$one_time_shipping; }
 }
 
@@ -749,16 +750,22 @@ $store_api_order->calculate_totals( true );
 renewal_expect( 0, Renewal_Test_Lookup::$calls, 'Store API checkout order ignores renewal after_calculate_totals hook' );
 
 // Copied renewal metadata excludes the parent order's renewal fingerprints.
-$copied_meta = apply_filters( 'wc_subscriptions_renewal_order_data', array(
+$source_meta = array(
 	'_sst_shipping_address_verification' => array( 'status' => 'verified' ),
 	'_wootax_renewal_quote_hash'          => 'stale-parent-hash',
 	'_wootax_renewal_capture_hash'        => 'stale-parent-capture-hash',
 	'_wootax_shipping_reference'         => 'stale-parent-reference',
 	'_wootax_shipping_review'            => 'captured',
 	'_wootax_shipping_review_noted'      => 'captured',
+	'_wootax_packages'                    => serialize( array( array( 'cart_id' => 'old-parent-cart', 'sst_shipping_ref' => 'v1:' . str_repeat( 'a', 64 ) ) ) ),
+	'_wootax_status'                      => 'captured',
+	'_wootax_data_import_upload'          => '{"packages":[]}',
 	'keep_me'                             => 'yes',
-) );
-renewal_expect( array( 'keep_me' => 'yes' ), $copied_meta, 'Renewal metadata copy strips address verification and fingerprints' );
+);
+foreach ( array( 'subscription', 'parent', 'renewal_order', 'resubscribe_order' ) as $copy_type ) {
+	$copied_meta = apply_filters( "wc_subscriptions_{$copy_type}_data", $source_meta );
+	renewal_expect( array( 'keep_me' => 'yes' ), $copied_meta, "$copy_type copy strips TaxCloud reporting state and verification metadata" );
+}
 
 // One-time-shipping renewal packages use the order's customer ID, not get_current_user_id().
 $GLOBALS['current_user_id'] = 99999;
@@ -891,5 +898,91 @@ $GLOBALS['test_subscriptions'][ $subscription->get_id() ] = $subscription;
 do_action( 'woocommerce_scheduled_subscription_payment', $subscription->get_id() );
 renewal_expect( 2, Renewal_Test_Lookup::$calls, 'Pre-payment guard re-quotes 100%-discounted $0 pending renewal' );
 renewal_expect( true, ( new SST_Order( $free_discounted, true ) )->has_valid_renewal_quote(), '100%-discounted $0 renewal finishes with valid matching quote' );
+
+// WCS persists copied data before firing wcs_renewal_order_created. Orders
+// created for resubscription instead go through the usual new quote lifecycle.
+function SST() { return (object) array( 'version' => 'fixture' ); }
+function wc_get_is_paid_statuses() { return array( 'processing', 'completed' ); }
+require dirname( __DIR__ ) . '/includes/class-sst-order-controller.php';
+$GLOBALS['mock_wc'] = new class() {
+	public function is_rest_api_request() { return false; }
+	public function is_store_api_request() { return false; }
+};
+
+class Renewal_Copy_Test_Order extends WC_Order {
+	public $meta = array();
+	public $contains_renewal = true;
+	public $shipping_postcode = '78701';
+	private $previous_postcode = '78701';
+
+	public function get_type() { return 'shop_order'; }
+	public function get_shipping_postcode() { return $this->shipping_postcode; }
+	public function get_changes() {
+		return $this->previous_postcode === $this->shipping_postcode ? array() : array( 'shipping' => array( 'postcode' => $this->shipping_postcode ) );
+	}
+	public function get_base_data() {
+		return array( 'status' => $this->status, 'shipping' => array( 'country' => 'US', 'postcode' => $this->previous_postcode ) );
+	}
+	public function save() {
+		do_action( 'woocommerce_before_order_object_save', $this );
+		$this->previous_postcode = $this->shipping_postcode;
+		do_action( 'woocommerce_after_order_object_save', $this );
+	}
+	public function save_meta_data() {}
+}
+
+add_filter( 'wootax_order_packages', static function ( $packages, $order ) {
+	if ( $order instanceof Renewal_Copy_Test_Order ) {
+		foreach ( $packages as &$package ) {
+			$package['destination'] = new TaxCloud\Address( '100 Fixture Way', '', 'Austin', 'TX', $order->get_shipping_postcode() );
+			$package['sst_shipping_ref'] = SST_Shipping_Destination::reference( array(
+				'country' => 'US', 'state' => 'TX', 'city' => 'Austin', 'address' => '100 Fixture Way', 'postcode' => $order->get_shipping_postcode(),
+			) );
+		}
+		unset( $package );
+	}
+	return $packages;
+}, 20, 2 );
+
+$previous_shipping = array( 'country' => 'US', 'state' => 'TX', 'city' => 'Austin', 'address' => '100 Fixture Way', 'postcode' => '78701' );
+$old_reference = SST_Shipping_Destination::reference( $previous_shipping );
+$legacy_subscription = new Renewal_Copy_Test_Order();
+$legacy_subscription->shipping_postcode = '78702';
+$legacy_subscription->meta = array(
+	'_wootax_packages' => serialize( array( array( 'cart_id' => 'parent-cart', 'cart_items' => array(), 'sst_shipping_ref' => $old_reference ) ) ),
+	'_wootax_status' => 'captured',
+	'_wootax_data_import_upload' => wp_json_encode( array( 'packages' => array( array( 'sst_shipping_ref' => $old_reference ) ) ) ),
+);
+
+foreach ( array( 'renewal_order', 'resubscribe_order' ) as $copy_type ) {
+	$is_renewal = 'renewal_order' === $copy_type;
+	// Also model an uncaptured parent quote inherited by resubscription.
+	$legacy_subscription->meta['_wootax_status'] = $is_renewal ? 'captured' : 'pending';
+	$child = renewal_fixture( new Renewal_Copy_Test_Order(), array( $quote ) );
+	$child->id = $is_renewal ? 435614 : 435615;
+	$child->contains_renewal = $is_renewal;
+	$child->shipping_postcode = $legacy_subscription->shipping_postcode;
+	$child->meta = apply_filters( "wc_subscriptions_{$copy_type}_data", $legacy_subscription->meta, $child, $legacy_subscription );
+	$child->save();
+
+	$sst = new SST_Order( $child );
+	renewal_expect( '', $sst->get_shipping_review(), "$copy_type initial save has no false shipping review" );
+	renewal_expect( array(), $child->notes, "$copy_type initial save has no false review note" );
+	renewal_expect( array(), $sst->get_packages(), "$copy_type starts without the parent's quote" );
+	renewal_expect( '', $sst->get_meta( 'data_import_upload' ), "$copy_type starts without the parent's upload journal" );
+
+	if ( $is_renewal ) {
+		run_renewal( $child, $legacy_subscription, 1, 'Renewal after copying a subscription with edited shipping' );
+	} else {
+		renewal_expect( true, $sst->calculate_taxes(), 'The resubscribe order can quote its own shipping address' );
+	}
+	renewal_expect( SST_Shipping_Destination::reference( array_replace( $previous_shipping, array( 'postcode' => '78702' ) ) ), $sst->get_meta( 'shipping_reference' ), "$copy_type gets a fresh reference for its own address" );
+	$child->paid = true;
+	$child->status = 'processing';
+	$child->save();
+	renewal_expect( true, $sst->do_capture(), "$copy_type reports the fresh quote" );
+	renewal_expect( 'fixture-cart', end( Renewal_Test_Lookup::$captures ), "$copy_type captures its own cart ID" );
+	renewal_expect( array(), $child->notes, "$copy_type never creates a false shipping note" );
+}
 
 echo "Subscription renewal tax regression checks passed ($assertions assertions).\n";

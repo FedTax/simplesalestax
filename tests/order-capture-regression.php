@@ -5,10 +5,13 @@
 define( 'ABSPATH', __DIR__ . '/' );
 
 function __( $message ) { return $message; }
-function add_filter() {}
+function add_filter( $hook, $callback, $priority = 10, $accepted_args = 1 ) {
+	$GLOBALS['capture_test_filter_callbacks'][ $hook ][ $priority ][] = array( $callback, $accepted_args );
+}
 function add_action( $hook, $callback, $priority = 10, $accepted_args = 1 ) {
 	$GLOBALS['capture_test_actions'][ $hook ][ $priority ][] = array( $callback, $accepted_args );
 }
+function doing_filter( $hook ) { return false; }
 function do_action( $hook, ...$args ) {
 	$callbacks = $GLOBALS['capture_test_actions'][ $hook ] ?? array();
 	ksort( $callbacks );
@@ -22,8 +25,16 @@ function wcs_order_contains_renewal( $order ) { return $order->renewal; }
 function wc_get_price_decimals() { return 2; }
 function get_option( $name, $default = false ) { return $GLOBALS['wp_options'][ $name ] ?? $default; }
 function wc_round_tax_total( $value, $precision = null ) { return round( (float) $value, is_null( $precision ) ? wc_get_price_decimals() : (int) $precision ); }
-function apply_filters( $name, $value ) {
-	return $GLOBALS['capture_test_filters'][ $name ] ?? $value;
+function apply_filters( $name, $value, ...$args ) {
+	$value = $GLOBALS['capture_test_filters'][ $name ] ?? $value;
+	$callbacks = $GLOBALS['capture_test_filter_callbacks'][ $name ] ?? array();
+	ksort( $callbacks );
+	foreach ( $callbacks as $group ) {
+		foreach ( $group as list( $callback, $accepted_args ) ) {
+			$value = $callback( ...array_slice( array_merge( array( $value ), $args ), 0, $accepted_args ) );
+		}
+	}
+	return $value;
 }
 function sst_unslash( $value ) { return $value; }
 function maybe_unserialize( $value ) { return 'a:' === substr( $value, 0, 2 ) ? unserialize( $value ) : $value; }
@@ -536,6 +547,19 @@ foreach ( array( false, true ) as $conflict ) {
 	$before = shipping_capture_count();
 	expect_same( ! $conflict, $sst->do_capture(), 'All shipping packages must agree before dispatch' );
 	expect_same( $before + ( $conflict ? 0 : 3 ), shipping_capture_count(), 'Conflict stops all package writes' );
+}
+
+// A pre-capture extension can change the address after the first comparison.
+add_action( 'sst_before_order_capture', static function ( $order ) {
+	$order->shipping_postcode = '98109';
+} );
+foreach ( array( 'v1', 'v3' ) as $api ) {
+	list( $order, $sst, $original ) = paid_shipping_fixture( 'regular', $api );
+	$before = shipping_capture_count( $api );
+	expect_same( false, $sst->do_capture(), "$api rechecks shipping after the before-capture action" );
+	expect_same( $before, shipping_capture_count( $api ), "$api sends no capture for a late destination edit" );
+	expect_same( 'pending', $sst->get_shipping_review(), "$api records the late destination edit" );
+	expect_same( array( $original ), $sst->get_packages(), "$api keeps the original quote" );
 }
 
 echo "Order capture regression checks passed (fake API; no external capture).\n";

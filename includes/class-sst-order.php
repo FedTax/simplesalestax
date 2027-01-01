@@ -503,19 +503,8 @@ class SST_Order extends SST_Abstract_Cart {
 			$packages = array();
 		}
 
-		$paid      = $this->order->is_paid() || $this->order->get_date_paid();
 		$reference = SST_Shipping_Destination::package_reference( $packages );
-		$status    = $this->get_taxcloud_status();
-		$review    = $this->get_shipping_review();
-		if ( ! $paid && 'pending' === $status && '' === $review && $this->order->get_id()
-			&& array_intersect_key( $this->order->get_changes(), array( 'status' => true, 'date_paid' => true ) )
-		) {
-			// A gateway or administrator can change the paid status during the
-			// same save. That does not make the previous quote replaceable.
-			$paid = $this->was_paid( $this->get_original_shipping_order_data() );
-		}
-
-		if ( $paid || 'pending' !== $status || '' !== $review ) {
+		if ( $this->has_payment_evidence() || 'pending' !== $this->get_taxcloud_status() || $this->get_shipping_review() ) {
 			if ( $this->check_shipping_review( false, $packages ) ) {
 				return false;
 			}
@@ -598,6 +587,45 @@ class SST_Order extends SST_Abstract_Cart {
 		return ! empty( $original['date_paid'] ) || in_array( $original['status'] ?? '', wc_get_is_paid_statuses(), true );
 	}
 
+	/** Payment still counts if the same edit removes the paid status or date. */
+	public function has_payment_evidence() {
+		if ( $this->order->is_paid() || $this->order->get_date_paid( 'edit' ) ) {
+			return true;
+		}
+
+		return $this->order->get_id()
+			&& array_intersect_key( $this->order->get_changes(), array( 'shipping' => true, 'status' => true, 'date_paid' => true ) )
+			&& $this->was_paid( $this->get_original_shipping_order_data() );
+	}
+
+	/** A captured or partially refunded order still has a sale reported to TaxCloud. */
+	public function has_reported_sale() {
+		return in_array( $this->get_taxcloud_status(), array( 'captured', 'partially_refunded' ), true );
+	}
+
+	/** Whether native shipping recalculation would overwrite collected TaxCloud tax. */
+	public function should_preserve_paid_taxes() {
+		return $this->has_reported_sale()
+			|| ( $this->has_payment_evidence() && (
+				$this->get_shipping_review()
+				|| $this->get_meta( 'shipping_reference', true, 'edit' )
+				|| $this->get_meta( 'data_import_upload', true, 'edit' )
+				|| $this->get_packages()
+			) );
+	}
+
+	/** Original shipping evidence can also live in an interrupted Data Import upload. */
+	private function get_shipping_quote_packages() {
+		$upload = json_decode( (string) $this->get_meta( 'data_import_upload', true, 'edit' ), true );
+		return array_merge( $this->get_packages(), (array) ( $upload['packages'] ?? array() ) );
+	}
+
+	/** Whether the original quote depends on the persisted shipping address. */
+	public function has_quoted_shipping_destination() {
+		return SST_Shipping_Destination::is_reference( $this->get_meta( 'shipping_reference', true, 'edit' ) )
+			|| SST_Shipping_Destination::is_reference( SST_Shipping_Destination::package_reference( $this->get_shipping_quote_packages() ) );
+	}
+
 	/** Old packages have no provenance. Only infer shipping for ordinary shipped orders. */
 	private function has_legacy_shipping_method() {
 		foreach ( $this->order->get_shipping_methods() as $method ) {
@@ -648,30 +676,19 @@ class SST_Order extends SST_Abstract_Cart {
 			return false;
 		}
 
-		$paid          = $this->order->is_paid() || $this->order->get_date_paid();
-		$changes       = $this->order->get_changes();
-		$shipping_edit = isset( $changes['shipping'] ) && $this->order->get_id();
-		$previous      = null;
-		if ( ! $paid && ! $captured && '' === $review ) {
-			if ( ! $this->order->get_id() || ! array_intersect_key( $changes, array( 'shipping' => true, 'status' => true, 'date_paid' => true ) ) ) {
-				return false;
-			}
-			$previous = $this->get_original_shipping_order_data();
-			if ( ! $this->was_paid( $previous ) ) {
-				return false;
-			}
+		if ( ! $captured && '' === $review && ! $this->has_payment_evidence() ) {
+			return false;
 		}
 
-		$saved        = $this->get_packages();
-		$upload       = json_decode( (string) $this->get_meta( 'data_import_upload' ), true );
-		$evidence     = array_merge( $saved, (array) ( $upload['packages'] ?? array() ) );
-		$original     = (string) $this->get_meta( 'shipping_reference', true, 'edit' );
-		$quoted       = SST_Shipping_Destination::package_reference( $evidence );
-		$replacement  = SST_Shipping_Destination::package_reference( $proposed ?? array() );
-		$original     = '' !== $original ? $original : $quoted;
-		$legacy_prior = '';
+		$shipping_edit = isset( $this->order->get_changes()['shipping'] ) && $this->order->get_id();
+		$evidence      = $this->get_shipping_quote_packages();
+		$original      = (string) $this->get_meta( 'shipping_reference', true, 'edit' );
+		$quoted        = SST_Shipping_Destination::package_reference( $evidence );
+		$replacement   = SST_Shipping_Destination::package_reference( $proposed ?? array() );
+		$original      = '' !== $original ? $original : $quoted;
+		$legacy_prior  = '';
 		if ( '' === $original && $shipping_edit && ( $evidence || $captured ) && $this->has_legacy_shipping_method() ) {
-			$previous = $previous ?? $this->get_original_shipping_order_data();
+			$previous = $this->get_original_shipping_order_data();
 			if ( ( $captured || $this->was_paid( $previous ) ) && ! empty( $previous['shipping']['country'] ) ) {
 				$legacy_prior = SST_Shipping_Destination::reference( $previous['shipping'] );
 			}

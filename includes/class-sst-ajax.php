@@ -374,13 +374,16 @@ class SST_Ajax {
 		}
 
 		$sst_order = new SST_Order( $order );
-		if ( $sst_order->get_shipping_review() ) {
+		if ( $sst_order->check_shipping_review( true ) ) {
 			wp_die( esc_html( $sst_order->get_shipping_review_message() ) );
 			return;
 		}
 
-		// Let Woo take the reins if the customer is international.
+		// WooCommerce would otherwise recalculate from the unsaved location.
 		if ( 'US' !== $country ) {
+			if ( $sst_order->has_reported_sale() || ( $sst_order->has_payment_evidence() && $sst_order->has_quoted_shipping_destination() ) ) {
+				wp_die( esc_html__( 'Save the shipping address and review the collected tax before recalculating this paid order.', 'simple-sales-tax' ) );
+			}
 			return;
 		}
 

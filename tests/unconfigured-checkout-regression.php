@@ -45,6 +45,7 @@ function add_action( $hook, $callback, $priority = 10, $accepted = 1 ) {
 }
 function do_action() {}
 function __( $message ) { return $message; }
+function is_wp_error( $value ) { return $value instanceof WP_Error; }
 function esc_html( $text ) { return $text; }
 function sanitize_text_field( $text ) { return trim( (string) $text ); }
 function sanitize_key( $key ) { return strtolower( (string) $key ); }
@@ -57,7 +58,7 @@ function sst_subs_active() { return false; }
 function is_admin() { return false; }
 function is_cart() { global $test_context; return 'cart' === $test_context; }
 function is_checkout() { global $test_context; return 'checkout' === $test_context; }
-function doing_action() { return false; }
+function doing_action( $hook ) { return $hook === ( $GLOBALS['checkout_action'] ?? '' ); }
 function is_user_logged_in() { return false; }
 function wp_get_current_user() { return (object) array( 'roles' => array() ); }
 function get_current_user_id() { return 0; }
@@ -269,7 +270,12 @@ $test_woocommerce = new class {
 			public function get_shipping_city() { return 'Springfield'; }
 			public function get_shipping_state() { return 'CO'; }
 			public function get_shipping_postcode() { return '94016'; }
+			public function get_billing_country() { return 'US'; }
+			public function get_billing_address() { return '742 Evergreen Terrace'; }
+			public function get_billing_address_2() { return ''; }
+			public function get_billing_city() { return 'Springfield'; }
 			public function get_billing_state() { return 'CO'; }
+			public function get_billing_postcode() { return '94016'; }
 		};
 		$cart           = $this->cart;
 		$this->shipping = new class( $cart ) {
@@ -416,5 +422,96 @@ $checkout->handle_checkout( $import_order, new WP_REST_Request() );
 expect_same( 0, $import_order->calculate_totals_calls, 'Data Import preserves the Store API order total' );
 expect_same( $packages, maybe_unserialize( $import_order->get_meta( '_wootax_packages' ) ), 'Data Import still saves packages for capture' );
 expect_same( 1, $import_order->saves, 'Data Import persists the capture metadata' );
+
+// Classic Checkout copies billing to the session's shipping address, but
+// leaves the persisted shipping address empty on a virtual-only order.
+class QIT_Test_Virtual_Order extends WC_Order {
+	public $created_via = 'checkout';
+	public $paid = false;
+	public $notes = array();
+	public function is_paid() { return $this->paid; }
+	public function get_date_paid() { return $this->paid ? '2026-12-15' : null; }
+	public function get_shipping_country() { return ''; }
+	public function get_shipping_state() { return ''; }
+	public function get_shipping_city() { return ''; }
+	public function get_shipping_address_1() { return ''; }
+	public function get_shipping_address_2() { return ''; }
+	public function get_shipping_postcode() { return ''; }
+	public function get_billing_country() { return WC()->customer->get_billing_country(); }
+	public function get_billing_state() { return WC()->customer->get_billing_state(); }
+	public function get_billing_city() { return WC()->customer->get_billing_city(); }
+	public function get_billing_address_1() { return WC()->customer->get_billing_address(); }
+	public function get_billing_address_2() { return WC()->customer->get_billing_address_2(); }
+	public function get_billing_postcode() { return WC()->customer->get_billing_postcode(); }
+	public function get_shipping_methods() { return array(); }
+	public function get_type() { return 'shop_order'; }
+	public function get_refunds() { return array(); }
+	public function has_status( $status ) { return false; }
+	public function get_date_completed() { return null; }
+	public function add_order_note( $note, $customer_note = false ) { $this->notes[] = $note; return count( $this->notes ); }
+	public function save_meta_data() {}
+}
+class QIT_Test_Capture_Carts {
+	public static $cart_ids = array();
+	public function create_order( $cart_id, $order_id, $capture, $dates ) {
+		self::$cart_ids[] = $cart_id;
+		return array( 'orderId' => $order_id );
+	}
+}
+class_alias( QIT_Test_Capture_Carts::class, 'TaxCloud_V3\Carts' );
+
+$test_settings['data_mover'] = false;
+$test_settings['api_version'] = 'v3';
+$test_settings['disable_virtual_split'] = 'yes';
+$test_woocommerce->cart = new class extends QIT_Test_Cart {
+	public function needs_shipping() { return false; }
+};
+$ordinary_destination = sst_get_cart_shipping_address();
+$custom_destination = array_replace( $ordinary_destination, array( 'address' => '5 Vendor Shipping Way' ) );
+$marked_packages = sst_mark_cart_shipping_packages( array(
+	array( 'destination' => $ordinary_destination ),
+	array( 'destination' => $custom_destination ),
+) );
+expect_same( SST_Shipping_Destination::reference( $ordinary_destination ), $marked_packages[0]['sst_shipping_ref'], 'Ordinary cart packages record the customer shipping destination' );
+expect_same( false, isset( $marked_packages[1]['sst_shipping_ref'] ), 'Custom cart destinations remain untagged' );
+
+$virtual_package = sst_create_virtual_cart_package( array() );
+expect_same( true, SST_Shipping_Destination::is_reference( $virtual_package['sst_shipping_ref'] ), 'Virtual quote uses the populated session destination' );
+$quote = array(
+	'sst_shipping_ref' => $virtual_package['sst_shipping_ref'],
+	'sst_uses_billing' => $virtual_package['sst_uses_billing'],
+	'api_version' => 'v3',
+	'customer_id' => 0,
+	'cart_id' => 'virtual-only-quote',
+	'cart_items' => array( array( 'type' => 'line_item', 'id' => 12 ) ),
+);
+$test_woocommerce->session->set( 'sst_packages', array( $quote ) );
+$order = new QIT_Test_Virtual_Order();
+$GLOBALS['checkout_action'] = 'woocommerce_checkout_order_created';
+$checkout->handle_legacy_checkout( $order );
+unset( $GLOBALS['checkout_action'] );
+
+$sst = new SST_Order( $order );
+$order->paid = true;
+expect_same( true, $sst->do_capture(), 'Classic virtual-only checkout captures after payment with no stored order shipping address' );
+expect_same( '', $sst->get_shipping_review(), 'Classic virtual-only checkout has no false hold' );
+expect_same( array(), $order->notes, 'Classic virtual-only checkout has no review note' );
+expect_same( array( 'virtual-only-quote' ), QIT_Test_Capture_Carts::$cart_ids, 'Capture uses the original virtual quote' );
+expect_same( SST_Shipping_Destination::INDEPENDENT, $sst->get_meta( 'shipping_reference' ), 'The completed quote is independent of order shipping' );
+expect_same( true, $sst->get_packages()[0]['sst_uses_billing'], 'The session destination derived from billing remains attributable to billing' );
+expect_same( array( $quote ), $test_woocommerce->session->get( 'sst_packages' ), 'The original cart session packages are preserved' );
+
+// Blocks stores the session shipping address on the order, even for virtual items.
+$test_settings['data_mover'] = true;
+$blocks_order = new class extends QIT_Test_Virtual_Order {
+	public $created_via = 'store-api';
+	public function get_shipping_country() { return WC()->customer->get_shipping_country(); }
+	public function get_shipping_state() { return WC()->customer->get_shipping_state(); }
+	public function get_shipping_city() { return WC()->customer->get_shipping_city(); }
+	public function get_shipping_address_1() { return WC()->customer->get_shipping_address(); }
+	public function get_shipping_postcode() { return WC()->customer->get_shipping_postcode(); }
+};
+$checkout->handle_checkout( $blocks_order, new WP_REST_Request() );
+expect_same( $quote['sst_shipping_ref'], ( new SST_Order( $blocks_order ) )->get_meta( 'shipping_reference' ), 'Blocks checkout keeps its persisted shipping reference' );
 
 echo "Unconfigured checkout QIT and Data Import regression checks passed.\n";

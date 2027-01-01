@@ -6,6 +6,12 @@ require dirname( __DIR__ ) . '/includes/class-sst-order-controller.php';
 
 function wc_get_is_paid_statuses() { return array( 'processing', 'completed' ); }
 function SST() { return (object) array( 'version' => 'fixture' ); }
+function WC() {
+	return new class() {
+		public function is_rest_api_request() { return true; }
+	};
+}
+function sst_order_calculate_taxes( $order ) { ++$order->sst_requotes; }
 class SST_Shipping {
 	public static function is_local_pickup( $methods ) { return in_array( 'local_pickup', $methods, true ); }
 }
@@ -253,5 +259,126 @@ $order->save();
 expect_same( '', $sst->get_shipping_review(), 'Filtered marketplace parent stays quiet' );
 expect_same( true, $sst->do_capture(), 'Capture filter keeps its existing return semantics' );
 unset( $GLOBALS['capture_test_filters']['sst_should_capture_order'] );
+
+// Model WooCommerce's native tax overwrite, aggregation via the item getter,
+// and the order saves in update_taxes() and calculate_totals().
+class Native_Shipping_Test_Item {
+	public $type = 'line_item';
+	public $total = 100.0;
+	private $order_id;
+	private $taxes = array( 'total' => array( 1 => 10.0 ), 'subtotal' => array( 1 => 10.0 ) );
+
+	public function __construct( $order_id ) { $this->order_id = $order_id; }
+	public function get_order_id() { return $this->order_id; }
+	public function get_type() { return $this->type; }
+	public function set_taxes( $taxes ) { $this->taxes = $taxes; }
+	public function get_taxes( $context = 'view' ) {
+		return 'edit' === $context ? $this->taxes : apply_filters( 'woocommerce_order_item_get_taxes', $this->taxes, $this );
+	}
+}
+
+class Native_Shipping_Test_Order extends Shipping_Save_Test_Order {
+	public $total = 110.0;
+	public $created_via = 'checkout';
+	public $sst_requotes = 0;
+	public function get_created_via() { return $this->created_via; }
+	public function calculate_totals( $and_taxes = true ) {
+		if ( $and_taxes ) {
+			do_action( 'woocommerce_order_before_calculate_taxes', array(), $this );
+			$item = $this->items[9001];
+			$item->set_taxes( array( 'total' => array( 42 => 9.21 ), 'subtotal' => array( 42 => 9.21 ) ) );
+			$this->tax = array_sum( $item->get_taxes()['total'] );
+			$this->save();
+		}
+		$this->total = 100.0 + $this->tax;
+		$this->save();
+		do_action( 'woocommerce_order_after_calculate_totals', $and_taxes, $this );
+	}
+}
+
+function native_shipping_order( $status = 'pending', $reference = null ) {
+	list( $order, $sst, $package ) = paid_shipping_fixture( 'regular', 'v1', true, $reference, new Native_Shipping_Test_Order() );
+	$order->tax = 10.0;
+	$order->items[9001] = new Native_Shipping_Test_Item( $order->get_id() );
+	$order->status = 'processing';
+	$sst->update_meta( 'status', $status );
+	$order->save();
+	return array( $order, $sst, $package );
+}
+
+function expect_preserved_native_taxes( $order, $label ) {
+	expect_same( 10.0, $order->tax, "$label preserves aggregate tax" );
+	expect_same( 110.0, $order->total, "$label preserves the total" );
+	expect_same( array( 'total' => array( 1 => 10.0 ), 'subtotal' => array( 1 => 10.0 ) ), $order->items[9001]->get_taxes( 'edit' ), "$label preserves the persisted item taxes" );
+}
+
+// Like Composite Products, this REST extension saves before core calculates totals.
+add_filter( 'woocommerce_rest_pre_insert_shop_order_object', static function ( $order, $request ) {
+	if ( ! empty( $request['pre_save'] ) ) {
+		$order->calculate_totals( false );
+	}
+	return $order;
+}, 10, 2 );
+
+SST_Settings::$trigger = 'completed';
+foreach ( array( false, true ) as $pre_save ) {
+	foreach ( array( 'material', 'cosmetic', 'restore', 'independent' ) as $edit ) {
+		list( $order, $sst ) = native_shipping_order( 'material' === $edit ? 'pending' : 'captured', 'independent' === $edit ? SST_Shipping_Destination::INDEPENDENT : null );
+		$street = '2 Microsoft Way';
+		if ( 'restore' === $edit ) {
+			$order->created_via = 'rest-api';
+			$order->shipping_address_1 = $street;
+			$order->save();
+			expect_same( 'captured', $sst->get_shipping_review(), 'Restoration fixture starts with a captured review' );
+			$street = '1 Microsoft Way';
+		} elseif ( 'cosmetic' === $edit ) {
+			$street = '1 MICROSOFT Way';
+		}
+		$order->shipping_address_1 = $street;
+		$request = new ArrayObject( array( 'shipping' => array( 'address_1' => $street ), 'pre_save' => $pre_save ) );
+		$order = apply_filters( 'woocommerce_rest_pre_insert_shop_order_object', $order, $request, false );
+		expect_same( ! $pre_save, isset( $order->get_changes()['shipping'] ), 'Fixture models pre-insert clearing the shipping changes' );
+		$order->calculate_totals( true );
+		expect_preserved_native_taxes( $order, "$edit REST update (pre-save " . ( $pre_save ? 'on' : 'off' ) . ')' );
+		expect_same( 0, $order->sst_requotes, "$edit suppresses the late SST recalculation" );
+		expect_same( 'material' === $edit ? 'pending' : '', $sst->get_shipping_review(), "$edit has the expected review state" );
+		if ( 'material' !== $edit ) {
+			$order->calculate_totals( true );
+			expect_same( 9.21, $order->tax, 'REST shipping protection is consumed before an unrelated calculation on the same object' );
+			if ( 'restore' === $edit ) {
+				expect_same( 1, $order->sst_requotes, 'An unrelated calculation on a REST-created order can still use SST' );
+			}
+		}
+	}
+}
+
+// Aborted REST requests leave no preservation context on a reused order object.
+list( $order, $sst ) = native_shipping_order( 'captured' );
+$order->shipping_address_1 = '1 MICROSOFT Way';
+$request = new ArrayObject( array( 'shipping' => array( 'address_1' => $order->shipping_address_1 ), 'pre_save' => true ) );
+$order = apply_filters( 'woocommerce_rest_pre_insert_shop_order_object', $order, $request, false );
+$response = new RuntimeException( 'Fixture REST update aborted after pre-insert' );
+expect_same( $response, apply_filters( 'rest_request_after_callbacks', $response, array(), $request ), 'REST cleanup returns the original response' );
+$order->calculate_totals( true );
+expect_same( 9.21, $order->tax, 'An aborted request cannot affect a later calculation' );
+
+list( $order, $sst, $package ) = native_shipping_order();
+$sst->update_meta( 'data_import_upload', wp_json_encode( array( 'packages' => array( $package ) ) ) );
+$order->delete_meta_data( '_wootax_packages' );
+$order->delete_meta_data( '_wootax_shipping_reference' );
+$order->save_meta_data();
+$order->shipping_postcode = '98109';
+$order->calculate_totals( true );
+expect_preserved_native_taxes( $order, 'Paid order with only a Data Import journal' );
+expect_same( 'pending', $sst->get_shipping_review(), 'Journal evidence detects the discrepancy' );
+
+list( $order, $sst ) = native_shipping_order();
+$order->paid = false;
+$order->status = 'pending';
+$order->shipping_postcode = '98109';
+$order->calculate_totals( true );
+expect_preserved_native_taxes( $order, 'Same-save reopening while changing shipping' );
+expect_same( 'pending', $sst->get_shipping_review(), 'The original paid state is checked before save' );
+SST_Settings::$trigger = 'both';
 
 echo "Paid shipping destination regression checks passed (fake API; no external capture).\n";

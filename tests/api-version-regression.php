@@ -102,6 +102,7 @@ namespace {
 			self::$denied_cap = '';
 			self::$logs = array();
 			WC_Order::$persisted_meta = array();
+			WC_Order::$private_notes = array();
 			WC_Order::$fees = 1;
 			WC_Order::$status = 'completed';
 			WC_Order::$refunds = array();
@@ -208,8 +209,18 @@ namespace {
 	function wc_get_price_decimals() { return 2; }
 	function wc_get_page_id() { return 0; }
 	function current_user_can( $capability ) { return Routing_Http::$denied_cap !== $capability; }
-	function check_ajax_referer( $action, $field, $stop ) { return $action === ( $_POST[ $field ] ?? null ); }
-	function wp_send_json_error( $body, $status ) { throw new Routing_Ajax_Response( $body['message'], $status ); }
+	function check_ajax_referer( $action, $field, $stop = true ) { return $action === ( $_POST[ $field ] ?? null ); }
+	function wp_send_json_error( $body, $status ) {
+		$response = new Routing_Ajax_Response( $body['message'], $status );
+		$response->body = $body;
+		throw $response;
+	}
+	function wp_die( $message = '' ) { throw new Routing_Ajax_Response( $message ); }
+	function absint( $value ) { return abs( (int) $value ); }
+	function esc_html( $value ) { return htmlspecialchars( $value, ENT_QUOTES, 'UTF-8' ); }
+	function esc_html__( $value ) { return esc_html( $value ); }
+	function wc_clean( $value ) { return $value; }
+	function wc_save_order_items() { throw new LogicException( 'Recalculate reached item persistence before checking shipping' ); }
 	function sanitize_title( $value ) { return strtolower( $value ); }
 	function wc_get_order( $id ) { return $GLOBALS['routing_order']; }
 	function wp_unslash( $value ) { return $value; }
@@ -240,7 +251,7 @@ namespace {
 		public function __construct( $code, $message, $data = null ) { $this->message = $message; $this->code = $code; $this->data = $data; }
 		public function get_error_message() { return $this->message; }
 	}
-	class Routing_Ajax_Response extends RuntimeException {}
+	class Routing_Ajax_Response extends RuntimeException { public $body; }
 	class WC_Blocks_Utils {
 		public static function has_block_in_page() { return false; }
 	}
@@ -296,6 +307,7 @@ namespace {
 		public function get_date_paid() { return null; }
 		public function get_changes() { return array(); }
 		public static $persisted_meta = array();
+		public static $private_notes = array();
 		public static $fees = 1;
 		public static $status = 'completed';
 		public static $refunds = array();
@@ -325,6 +337,7 @@ namespace {
 		public function get_id() { return 42; }
 		public function get_customer_id() { return 42; }
 		public function get_type() { return 'shop_order'; }
+		public function get_status() { return self::$status; }
 		public function has_status( $statuses ) { return in_array( self::$status, (array) $statuses, true ); }
 		public function get_refunds() { return self::$refunds; }
 		public function get_data() {
@@ -351,7 +364,11 @@ namespace {
 		public function get_currency() { return 'USD'; }
 		public function get_total_refunded() { return 0; }
 		public function get_remaining_refund_amount() { return 10; }
-		public function add_order_note( $message ) { $this->notes[] = $message; return count( $this->notes ); }
+		public function add_order_note( $message, $customer_note = false ) {
+			$this->notes[] = $message;
+			if ( ! $customer_note ) { self::$private_notes[] = $message; }
+			return count( $this->notes );
+		}
 		public function save() {}
 	}
 	class Routing_Fee_Item {
@@ -1030,6 +1047,84 @@ namespace {
 			expect_same( false, strpos( $request[2]['body'], 'sst_shipping_ref' ), 'Data Import payload omits the internal reference' );
 		}
 	}
+
+	// The real admin handler must reject recalculation before WooCommerce
+	// can save line items or take over an international tax calculation.
+	foreach ( array( 'US', 'CA' ) as $country ) {
+		foreach ( array( 'active', 'unflagged' ) as $review_state ) {
+			Routing_Http::reset( 'v3' );
+			$routing_order = new WC_Order();
+			$order = new SST_Order( $routing_order );
+			$order->set_packages( array( $shipping_package ) );
+			WC_Order::$shipping_postcode = '27602';
+			if ( 'active' === $review_state ) {
+				$order->check_shipping_review( true );
+			}
+			$_POST = array( 'order_id' => '42', 'country' => $country, 'state' => 'NC', 'city' => 'Raleigh', 'postcode' => '27602', 'items' => 'order_item_qty%5B11%5D=2', 'security' => 'calc-totals' );
+			try {
+				SST_Ajax::calc_line_taxes();
+				throw new LogicException( "$country $review_state request fell through to WooCommerce" );
+			} catch ( Routing_Ajax_Response $response ) {
+				expect_same( $order->get_shipping_review_message(), $response->getMessage(), "$country $review_state shows the shipping review" );
+			}
+			expect_same( 'pending', $order->get_shipping_review(), "$country $review_state persists the review" );
+			expect_same( 1, count( $routing_order->notes ), "$country $review_state produces just one note" );
+			expect_same( array(), Routing_Http::$v3, "$country $review_state calls no TaxCloud API" );
+		}
+	}
+
+	foreach ( array( 'pending', 'captured', 'partially_refunded' ) as $status ) {
+		Routing_Http::reset( 'v3' );
+		$routing_order = new WC_Order();
+		$order = new SST_Order( $routing_order );
+		$order->set_packages( 'pending' === $status ? array( $shipping_package ) : array() );
+		$order->update_meta( 'status', $status );
+		$_POST = array( 'order_id' => '42', 'country' => 'CA', 'state' => 'BC', 'city' => 'Vancouver', 'postcode' => 'V5K 0A1', 'items' => '', 'security' => 'calc-totals' );
+		try {
+			SST_Ajax::calc_line_taxes();
+			throw new LogicException( "$status request fell through to WooCommerce before the address was saved" );
+		} catch ( Routing_Ajax_Response $response ) {
+			expect_same( true, false !== strpos( $response->getMessage(), 'Save the shipping address' ), "$status gets a message to save the address first" );
+		}
+		expect_same( '', $order->get_shipping_review(), "$status has no persisted discrepancy from the unsaved form" );
+	}
+
+	Routing_Http::reset( 'v3' );
+	WC_Order::$status = 'pending';
+	$routing_order = new WC_Order();
+	( new SST_Order( $routing_order ) )->set_packages( array( $shipping_package ) );
+	SST_Ajax::calc_line_taxes();
+	expect_same( '', ( new SST_Order( $routing_order ) )->get_shipping_review(), 'Unpaid non-US recalculation still falls through to WooCommerce' );
+
+	// The manual-capture AJAX endpoint surfaces the existing review exactly
+	// once. Use the Data Import store stub so the real lock and reload run.
+	Routing_Http::reset( 'v3' );
+	SST_Settings::set( 'data_mover', true );
+	Routing_Http::$import = true;
+	$routing_order = new WC_Order();
+	$order = new SST_Order( $routing_order );
+	$order->set_packages( array( $shipping_package ) );
+	$order->save_meta_data();
+	WC_Order::$shipping_postcode = '27602';
+	$_SERVER['REQUEST_METHOD'] = 'POST';
+	$_POST = array( 'order_id' => '42', 'nonce' => 'sst_capture_order_42' );
+	foreach ( array( 'first click', 'retry' ) as $attempt ) {
+		$routing_order = new WC_Order();
+		try {
+			SST_Ajax::capture_order();
+			throw new LogicException( 'Expected a shipping review AJAX response' );
+		} catch ( Routing_Ajax_Response $response ) {
+			expect_same( 409, $response->getCode(), "$attempt returns a conflict response" );
+			expect_same( 'sst_shipping_review', $response->body['outcome'], "$attempt returns the shipping review outcome" );
+			expect_same( false, $response->body['eligible'], "$attempt removes the capture action" );
+			expect_same( array(), $routing_order->notes, "$attempt adds no generic failure note" );
+		}
+	}
+	$order = new SST_Order( new WC_Order() );
+	expect_same( array( $order->get_shipping_review_message() ), WC_Order::$private_notes, 'Manual capture and retry produce a single private shipping warning' );
+	expect_same( 'pending', WC_Order::$persisted_meta['_wootax_shipping_review_noted'], 'The private review note marker is saved' );
+	expect_same( array(), Routing_Http::$v3, 'Manual capture retries send no API requests' );
+	$_POST = array();
 
 	// An imported order must carry the certificate that explains its zero tax.
 	$certificate_id = '10762000-1234-4321-abcd-123456789abc';

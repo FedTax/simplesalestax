@@ -1099,6 +1099,24 @@ class SST_Checkout extends SST_Abstract_Cart {
 		$this->cart = new SST_Cart_Proxy( WC()->cart );
 
 		$packages = $this->get_packages();
+		if ( doing_action( 'woocommerce_checkout_order_created' ) && ! $this->cart->needs_shipping()
+			&& 'pending' === $order->get_taxcloud_status() && ! $order->has_payment_evidence()
+			&& ! $wc_order->get_shipping_methods()
+			&& '' === SST_Shipping_Destination::reference( sst_get_order_shipping_address( $wc_order ) )
+		) {
+			// Classic checkout can quote a virtual cart using session shipping
+			// copied from billing, while leaving the order's shipping address empty.
+			$billing_reference = SST_Shipping_Destination::reference( sst_get_order_billing_address( $wc_order ) );
+			foreach ( $packages as &$package ) {
+				$reference = $package['sst_shipping_ref'] ?? '';
+				if ( SST_Shipping_Destination::is_reference( $reference ) ) {
+					$package['sst_uses_billing'] = $reference === $billing_reference;
+					$package['sst_shipping_ref'] = SST_Shipping_Destination::INDEPENDENT;
+				}
+			}
+			unset( $package );
+		}
+
 		if ( $certificate_id ) {
 			$applied = false;
 			foreach ( $packages as $package ) {
