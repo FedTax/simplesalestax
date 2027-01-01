@@ -46,6 +46,7 @@ class SST_Subscriptions {
 		add_action( 'woocommerce_cart_updated', array( $this, 'restore_shipping_taxes' ) );
 		add_action( 'woocommerce_checkout_update_order_meta', array( $this, 'destroy_session' ) );
 		add_filter( 'wc_subscriptions_subscription_data', array( $this, 'exclude_address_verification_meta' ) );
+		add_filter( 'wc_subscriptions_parent_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_renewal_order_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wc_subscriptions_resubscribe_order_data', array( $this, 'exclude_address_verification_meta' ) );
 		add_filter( 'wcs_renewal_order_created', array( $this, 'remember_renewal_order' ), PHP_INT_MIN );
@@ -82,7 +83,7 @@ class SST_Subscriptions {
 	}
 
 	/**
-	 * Keep verification results, note history, and quote fingerprints on the original order.
+	 * Keep verification results and TaxCloud reporting state on the original order.
 	 *
 	 * @param array $data Order data WooCommerce Subscriptions is about to copy.
 	 * @return array Data without the original order's verification and quote metadata.
@@ -92,7 +93,13 @@ class SST_Subscriptions {
 			$data['_sst_shipping_address_verification'],
 			$data['_sst_shipping_address_verification_notes'],
 			$data['_wootax_renewal_quote_hash'],
-			$data['_wootax_renewal_capture_hash']
+			$data['_wootax_renewal_capture_hash'],
+			$data['_wootax_shipping_reference'],
+			$data['_wootax_shipping_review'],
+			$data['_wootax_shipping_review_noted'],
+			$data['_wootax_packages'],
+			$data['_wootax_status'],
+			$data['_wootax_data_import_upload']
 		);
 		return $data;
 	}
@@ -480,6 +487,8 @@ class SST_Subscriptions {
 					'user'        => array(
 						'ID' => get_current_user_id(),
 					),
+					'sst_shipping_ref' => SST_Shipping_Destination::INDEPENDENT,
+					'sst_uses_billing'  => true,
 					'destination' => array(
 						'address'   => WC()->customer->get_billing_address(),
 						'address_2' => WC()->customer->get_billing_address_2(),
@@ -530,6 +539,8 @@ class SST_Subscriptions {
 					'user'        => array(
 						'ID' => $order->get_user_id(),
 					),
+					'sst_shipping_ref' => SST_Shipping_Destination::INDEPENDENT,
+					'sst_uses_billing'  => true,
 					'destination' => array(
 						'address'   => $order->get_billing_address_1(),
 						'address_2' => $order->get_billing_address_2(),

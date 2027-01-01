@@ -46,6 +46,7 @@ if ( 'setup' === $action ) {
 } elseif ( 'info' === $action ) {
   $result = array_intersect_key( $context, array_flip( array( 'username', 'password', 'productId', 'customerId', 'mode', 'localwp' ) ) );
   foreach ( array( 'cartClassic', 'checkoutClassic', 'cartBlock', 'checkoutBlock' ) as $key ) { $result[ $key ] = get_permalink( $context[ $key ] ); }
+  $result['subscriptions'] = function_exists( 'wcs_create_renewal_order' );
 } elseif ( 'configure' === $action ) {
   foreach ( array( 'dataMover', 'blocks', 'unconfigured', 'showExempt', 'checkoutExemption', 'rateLimit', 'manualCaptureOnly', 'classicCaptureEditor', 'dataImportStorefront' ) as $key ) { if ( isset( $input[ $key ] ) ) { $context[ $key ] = (bool) $input[ $key ]; } }
   if ( array_key_exists( 'failure', $input ) ) {
@@ -221,6 +222,51 @@ if ( 'setup' === $action ) {
   delete_user_meta( $context['customerId'], '_woocommerce_persistent_cart_' . get_current_blog_id() );
   update_option( 'sst_cypress_v3_context', $context, false );
   $result = array( 'productId' => $context['addressProductId'], 'address' => $address );
+} elseif ( 'paidShippingPayment' === $action || 'paidShippingRestUpdate' === $action ) {
+  $order = wc_get_order( $input['id'] );
+  if ( 'fixture' !== $context['mode'] || empty( $context['addressVerification'] ) || ! $order
+    || (int) $order->get_customer_id() !== (int) $context['customerId'] ) {
+    throw new Exception( 'Paid shipping cases require an order belonging to this fixture run.' );
+  }
+  wp_set_current_user( $context['adminId'] );
+  if ( 'paidShippingRestUpdate' === $action ) {
+    $request = new WP_REST_Request( 'PUT', '/wc/v3/orders/' . $order->get_id() );
+    $request->set_body_params( array( 'shipping' => array( 'address_1' => $input['street'] ) ) );
+    $response = rest_do_request( $request );
+    if ( $response->is_error() ) { throw new Exception( $response->as_error()->get_error_message() ); }
+    $persisted = new WC_Order( $order->get_id() );
+    $result = array( 'status' => $response->get_status(), 'saved' => $persisted->get_shipping_address_1() === $input['street'] );
+  } else {
+    $context['shippingReviewCaptureTrigger'] = empty( $input['capture'] ) ? 'completed' : 'processing';
+    update_option( 'sst_cypress_v3_context', $context, false );
+    SST_Settings::load_settings();
+    if ( ! empty( $input['renewal'] ) ) {
+      $subscription = wcs_create_subscription( array( 'order_id' => $order->get_id(), 'billing_period' => 'month', 'billing_interval' => 1 ) );
+      if ( is_wp_error( $subscription ) ) { throw new Exception( $subscription->get_error_message() ); }
+      $subscription->set_address( $order->get_address( 'billing' ), 'billing' );
+      $subscription->set_address( $order->get_address( 'shipping' ), 'shipping' );
+      $subscription->set_requires_manual_renewal( true );
+      foreach ( $order->get_items( array( 'line_item', 'shipping' ) ) as $item ) {
+        $copy = clone $item;
+        $copy->set_id( 0 );
+        $copy->set_order_id( $subscription->get_id() );
+        $subscription->add_item( $copy );
+      }
+      $subscription->calculate_totals( false );
+      $order = wcs_create_renewal_order( $subscription );
+      if ( is_wp_error( $order ) ) { throw new Exception( $order->get_error_message() ); }
+      if ( ! wcs_order_contains_renewal( $order ) ) { throw new Exception( 'Expected a real subscription renewal.' ); }
+    }
+    // Check payments in the fixture have no gateway transaction.
+    $order->payment_complete();
+    if ( ! empty( $input['capture'] ) && 'pending' === ( new SST_Order( $order ) )->get_taxcloud_status() ) {
+      // Blocks can reach processing before this fixture enables the processing trigger.
+      // Exercise the same capture path for a paid order that already reached that status.
+      do_action( 'woocommerce_order_status_processing', $order->get_id(), $order );
+    }
+    $result = array( 'id' => $order->get_id(), 'url' => $order->get_edit_order_url(), 'paid' => $order->is_paid(),
+      'hpos' => Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled() );
+  }
 } elseif ( 'addressResponse' === $action ) {
   if ( 'fixture' !== $context['mode'] || empty( $context['addressVerification'] ) || 'corrected' !== $input['outcome'] ) {
     throw new Exception( 'Address recovery requires the active fixture scenario.' );
@@ -229,7 +275,7 @@ if ( 'setup' === $action ) {
   update_option( 'sst_cypress_v3_context', $context, false );
   $result = true;
 } elseif ( 'addressVerificationReset' === $action ) {
-  unset( $context['addressVerification'] );
+  unset( $context['addressVerification'], $context['shippingReviewCaptureTrigger'] );
   update_option( 'sst_cypress_v3_context', $context, false );
   $result = true;
 } elseif ( 'addressOrderIds' === $action ) {
@@ -594,6 +640,16 @@ if ( 'setup' === $action ) {
     'notes' => array_map( function( $note ) { return $note->content; }, wc_get_order_notes( array( 'order_id' => $order->get_id(), 'limit' => 10 ) ) ),
     'packages' => maybe_unserialize( $order->get_meta( '_wootax_packages' ) ), 'certificate' => $order->get_meta( '_wootax_exempt_cert' ),
     'singlePurchaseCertificate' => json_decode( $order->get_meta( '_wootax_single_purchase_cert' ) ?: 'null', true ) );
+  if ( isset( $context['shippingReviewCaptureTrigger'] ) ) {
+    $result['shippingReview'] = $order->get_meta( '_wootax_shipping_review' );
+    $result['shippingAddress'] = $order->get_shipping_address_1();
+    $result['paid'] = $order->is_paid();
+    $result['reviewNotes'] = array_values( array_map( function( $note ) {
+      return array( 'content' => $note->content, 'customerNote' => (bool) $note->customer_note );
+    }, array_filter( wc_get_order_notes( array( 'order_id' => $order->get_id() ) ), function( $note ) {
+      return 0 === strpos( $note->content, 'TaxCloud capture is on hold.' ) || 0 === strpos( $note->content, 'The shipping destination changed after TaxCloud capture.' );
+    } ) ) );
+  }
   if ( ! empty( $context['addressVerification'] ) ) {
     $result['verification'] = $order->get_meta( '_sst_shipping_address_verification' );
     $result['verificationNotes'] = array_values( array_map( function( $note ) {

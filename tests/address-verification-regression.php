@@ -27,6 +27,9 @@ namespace {
 		foreach ( $GLOBALS['copy_filters'][ $hook ] ?? array() as $callback ) {
 			$value = $callback( $value );
 		}
+		if ( 'wootax_cart_packages_before_split' === $hook && isset( $GLOBALS['replace_cart_destination'] ) ) {
+			return ( $GLOBALS['replace_cart_destination'] )( $value );
+		}
 		return 'wootax_add_fees' === $hook ? false : $value;
 	}
 	function sst_storefront_active() { return false; }
@@ -111,6 +114,9 @@ namespace {
 		public function add_order_note( $note ) { $this->notes[] = $note; }
 		public function save_meta_data() {}
 	}
+	class WC_Cache_Helper {
+		public static function get_transient_version( $type ) { return 'fixture'; }
+	}
 	class Fixture_Session {
 		public $data = array();
 		public function get( $key, $default = null ) { return $this->data[ $key ] ?? $default; }
@@ -131,6 +137,8 @@ namespace {
 		public function record( $outcome ) { $this->handle_address_verification( $outcome ); }
 		public function packages() { return $this->create_packages(); }
 		protected function get_base_packages() { return $this->raw; }
+		public function cache_quote( $hash, $quote ) { $this->save_package( $hash, $quote ); }
+		public function cached_quote( $hash ) { return $this->get_saved_package( $hash ); }
 		public function get_certificate() { return null; }
 		protected function validate_exemption_certificate( $data, $errors ) {}
 		protected function process_checkout( $data, $order ) { ++$this->processed; SST_Addresses::save_order_verification( $order, WC()->session->get( 'sst_address_verification', array() ) ); }
@@ -234,6 +242,40 @@ namespace {
 	$mode = 422; $transients = array();
 	$origin = new SST_Origin_Address( 'fixture', true, '2 Main St', '', 'Riverside', 'CA', '92508' );
 	$checkout->raw = array( array( 'origin' => $origin, 'destination' => array( 'address_1' => '1 Main Drive', 'city' => 'Riverisde', 'state' => 'CA', 'postcode' => '92508', 'country' => 'US' ), 'contents' => array() ) );
+	$raw_reference = SST_Shipping_Destination::reference( $checkout->raw[0]['destination'] );
+	$checkout->raw[0]['sst_shipping_ref'] = $raw_reference;
+	$mode = 'corrected';
+	list( $verified_package ) = $checkout->packages();
+	same( '8114', $verified_package['destination']->getZip4(), 'The verifier supplied a ZIP extension' );
+	same( $raw_reference, $verified_package['sst_shipping_ref'], 'Verification preserves the raw shipping reference' );
+	$quote = $checkout->compress_package_data( $verified_package );
+	same( $raw_reference, $quote['sst_shipping_ref'], 'Real-time compression keeps the shipping reference' );
+	$settings['data_mover'] = true;
+	$verified_package['request'] = array( 'cartItems' => array() );
+	$verified_package['map'] = array();
+	$import = $checkout->compress_package_data( $verified_package );
+	same( $raw_reference, $import['sst_shipping_ref'], 'Data Import compression keeps the shipping reference' );
+	unset( $settings['data_mover'] );
+
+	$quote['cart_items'] = array( array( 'type' => 'line_item' ) );
+	$hash_method = new ReflectionMethod( SST_Abstract_Cart::class, 'get_package_hash' );
+	$hash_method->setAccessible( true );
+	$key = $hash_method->invoke( $checkout, $quote );
+	$checkout->cache_quote( $key, $quote );
+	same( $quote, ( new Fixture_Checkout() )->cached_quote( $key ), 'Session cache hits keep the original raw reference' );
+	$quote['sst_shipping_ref'] = SST_Shipping_Destination::INDEPENDENT;
+	$key = $hash_method->invoke( $checkout, $quote );
+	same( false, $checkout->cached_quote( $key ), 'Identical verified destination with a different source has a different cache entry' );
+	$GLOBALS['replace_cart_destination'] = static function ( $packages ) {
+		$packages[0]['destination']['address_1'] = '2 Vendor Shipping Drive';
+		return $packages;
+	};
+	list( $custom_package ) = $checkout->packages();
+	unset( $GLOBALS['replace_cart_destination'] );
+	same( false, isset( $custom_package['sst_shipping_ref'] ), 'A third-party destination replacement drops the original shipping provenance before verification' );
+	same( $raw_reference, $checkout->raw[0]['sst_shipping_ref'], 'Filtering a package leaves the original cart reference intact' );
+	$mode = 422;
+	$transients = array();
 	$blocked = false;
 	try { $hooks['woocommerce_store_api_checkout_update_customer_from_request']( null, $request ); } catch ( \Automattic\WooCommerce\StoreApi\Exceptions\RouteException $ex ) { $blocked = true; }
 	same( true, $blocked, 'Block checkout validates before a new draft is created' );

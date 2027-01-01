@@ -34,6 +34,7 @@ namespace {
 	class Certificate_Access_Test {
 		public static $actor = 42;
 		public static $version = 'v3';
+		public static $data_mover = false;
 		public static $calls = array();
 		public static $transients = array();
 		public static $meta = array();
@@ -95,7 +96,7 @@ namespace {
 	}
 	class SST_Settings {
 		public static function get( $key, $default = null ) {
-			$settings = array( 'api_version' => Certificate_Access_Test::$version, 'tc_id' => 'test', 'tc_key' => 'test', 'show_exempt' => 'true' );
+			$settings = array( 'api_version' => Certificate_Access_Test::$version, 'tc_id' => 'test', 'tc_key' => 'test', 'show_exempt' => 'true', 'data_mover' => Certificate_Access_Test::$data_mover );
 			return $settings[ $key ] ?? $default;
 		}
 	}
@@ -112,6 +113,10 @@ namespace {
 		}
 	}
 	class Certificate_UI_Order {
+		public $shipping_review_message = '';
+		public function get_shipping_review_message() { return $this->shipping_review_message; }
+		public function is_data_import_capture_candidate() { return true; }
+		public function can_capture_data_import_order() { return true; }
 		public $customer_id;
 		public $detail_reads = 0;
 		public function __construct( $customer_id ) { $this->customer_id = $customer_id; }
@@ -146,7 +151,10 @@ namespace {
 	function __( $message ) { return $message; }
 	function esc_html__( $message ) { return $message; }
 	function esc_html_e( $message ) { echo $message; }
-	function esc_html( $value ) { return $value; }
+	function esc_html( $value ) { return htmlspecialchars( $value, ENT_QUOTES, 'UTF-8' ); }
+	function esc_attr( $value ) { return esc_html( $value ); }
+	function esc_attr_e( $value ) { echo esc_attr( $value ); }
+	function disabled( $value ) { if ( $value ) { echo 'disabled="disabled"'; } }
 	function absint( $value ) { return abs( (int) $value ); }
 	function wp_unslash( $value ) { return $value; }
 	function sanitize_text_field( $value ) { return trim( (string) $value ); }
@@ -297,6 +305,32 @@ namespace {
 			expect_same( $allowed ? 1 : 0, Certificate_Access_Test::$customer_reads, 'Unauthorized table viewers never read billing details' );
 		}
 	}
+
+	// Render the order-scoped warning through the real template. The edited
+	// order can be visible to staff who cannot see its customer's certificates.
+	Certificate_Access_Test::$data_mover = true;
+	$order = new Certificate_UI_Order( 42 );
+	$order->shipping_review_message = '<b>Shipping needs review</b>';
+	foreach ( array( 2 => true, 3 => true, 43 => false ) as $actor => $can_edit ) {
+		Certificate_Access_Test::reset( 'v3', $actor );
+		$before = array( Certificate_Access_Test::$meta, Certificate_Access_Test::$transients );
+		ob_start();
+		sst_render_tax_meta_box( $order );
+		$html = ob_get_clean();
+		expect_same( $can_edit, false !== strpos( $html, 'sst-shipping-review' ), 'Review warning follows the order edit capability' );
+		expect_same( $can_edit, false !== strpos( $html, '&lt;b&gt;Shipping needs review&lt;/b&gt;' ), 'The real template escapes the warning' );
+		expect_same( false, false !== strpos( $html, '<b>Shipping needs review</b>' ), 'Review text is never interpreted as HTML' );
+		expect_same( false, false !== strpos( $html, 'sst-manual-capture' ), 'An active review hides the manual capture action' );
+		expect_same( array(), Certificate_Access_Test::$calls, 'Rendering the warning makes no network requests' );
+		expect_same( $before, array( Certificate_Access_Test::$meta, Certificate_Access_Test::$transients ), 'Rendering the warning writes no storage' );
+	}
+	Certificate_Access_Test::reset( 'v3', 2 );
+	$order->shipping_review_message = '';
+	ob_start();
+	sst_render_tax_meta_box( $order );
+	$html = ob_get_clean();
+	expect_same( true, false !== strpos( $html, 'sst-manual-capture' ), 'Eligible orders show manual capture when the review clears' );
+	Certificate_Access_Test::$data_mover = false;
 
 	foreach ( array( array( 43, 42 ), array( 3, 42 ), array( 2, 1 ), array( 3, 0 ), array( 0, 42 ), array( 42, 42 ) ) as $case ) {
 		list( $actor, $target ) = $case;

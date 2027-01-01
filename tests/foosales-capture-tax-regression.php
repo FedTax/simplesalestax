@@ -29,6 +29,10 @@ class SST_Logger {
 	public static function order_log( $message ) { self::$messages[] = $message; }
 }
 class WC_Order {
+	public function is_paid() { return false; }
+	public function get_date_paid() { return null; }
+	public function has_status( $status ) { return false; }
+	public function get_changes() { return array(); }
 	public $meta = array( '_foosales_order_source' => 'foosales_app' );
 	public $notes = array();
 	public $meta_saves = 0;

@@ -12,6 +12,7 @@ $WCFMmp = new stdClass();
 $filters = array();
 $settings = array( 'tc_id' => 'test-id', 'tc_key' => 'test-key' );
 
+function wp_json_encode( $value ) { return json_encode( $value ); }
 function add_action() {}
 function remove_action() {}
 function add_filter( $hook, $callback ) { $GLOBALS['filters'][ $hook ][] = $callback; }
@@ -411,6 +412,8 @@ foreach ( $callbacks as $callback ) {
 	expect_same( array( 12 ), array_keys( $order_packages[1]['contents'] ), "$integration order seller B items" );
 	expect_same( 'S-23', $order_packages[1]['origin']->getID(), "$integration order seller B origin" );
 	expect_same( 'CO', $order_packages[1]['destination']->getState(), "$integration virtual-only seller order uses billing" );
+	expect_same( SST_Shipping_Destination::reference( sst_get_order_shipping_address( $order ) ), $order_packages[0]['sst_shipping_ref'], "$integration physical seller package carries the shipping reference" );
+	expect_same( 'independent', $order_packages[1]['sst_shipping_ref'], "$integration virtual seller package is independent" );
 
 	// A virtual-only suborder may have a shipping charge, or omit its shipping address.
 	$order->items = array( 12 => $order->items[12] );
@@ -435,6 +438,7 @@ foreach ( $callbacks as $callback ) {
 	$order->shipping_state = '';
 	$order_packages = $order_tax->create_packages();
 	expect_same( 'NY', $order_packages[0]['destination']->getState(), "$integration virtual suborder uses parent shipping when its own address is missing" );
+	expect_same( 'independent', $order_packages[0]['sst_shipping_ref'], "$integration parent destination is independent of suborder shipping" );
 	unset( $settings['disable_virtual_split'] );
 	$order_packages = $order_tax->create_packages();
 	expect_same( 'CO', $order_packages[0]['destination']->getState(), "$integration virtual suborder without shipping address uses billing" );

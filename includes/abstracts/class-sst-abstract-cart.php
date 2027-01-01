@@ -4,6 +4,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit; // Exit if accessed directly.
 }
 
+require_once dirname( __DIR__ ) . '/class-sst-shipping-destination.php';
+
 /**
  * Abstract Cart.
  *
@@ -867,6 +869,14 @@ abstract class SST_Abstract_Cart {
 	 * @since 5.0
 	 */
 	protected function split_package( $package ) {
+		$shipping_reference = $package['sst_shipping_ref'] ?? '';
+		if ( SST_Shipping_Destination::is_reference( $shipping_reference )
+			&& $shipping_reference !== SST_Shipping_Destination::reference( $package['destination'] )
+		) {
+			// A package filter replaced the destination with an address of unknown provenance.
+			$shipping_reference = '';
+			unset( $package['sst_shipping_ref'] );
+		}
 		$packages = array();
 
 		// Convert destination address to Address object.
@@ -945,6 +955,13 @@ abstract class SST_Abstract_Cart {
 					// Keep the order customer when an admin or background job recalculates tax.
 					'user'        => $package['user'] ?? null,
 				);
+
+				if ( '' !== $shipping_reference ) {
+					$subpackage['sst_shipping_ref'] = $shipping_reference;
+				}
+				if ( ! empty( $package['sst_uses_billing'] ) ) {
+					$subpackage['sst_uses_billing'] = true;
+				}
 
 				if ( isset( $package['shipping'] ) ) {
 					$subpackage['shipping'] = $package['shipping'];

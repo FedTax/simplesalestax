@@ -101,7 +101,7 @@ class SST_Ajax {
 			$order->add_order_note( __( 'Manual capture in TaxCloud succeeded.', 'simple-sales-tax' ), false, true );
 			wp_send_json_success( $response );
 		}
-		if ( ! in_array( $result->get_error_code(), array( 'sst_capture_unavailable', 'sst_capture_busy' ), true ) ) {
+		if ( ! in_array( $result->get_error_code(), array( 'sst_capture_unavailable', 'sst_capture_busy', 'sst_shipping_review' ), true ) ) {
 			/* translators: %s: Capture failure message. */
 			$order->add_order_note( sprintf( __( 'Manual capture in TaxCloud failed: %s', 'simple-sales-tax' ), $message ), false, true );
 		}
@@ -367,14 +367,23 @@ class SST_Ajax {
 		$postcode       = strtoupper( sanitize_text_field( wp_unslash( $_POST['postcode'] ) ) );
 		$city           = sanitize_text_field( wp_unslash( $_POST['city'] ) );
 
-		// Let Woo take the reins if the customer is international.
-		if ( 'US' !== $country ) {
+		$order = wc_get_order( $order_id );
+		if ( ! $order instanceof WC_Order ) {
+			wp_die( esc_html__( 'Invalid order ID.', 'simple-sales-tax' ) );
 			return;
 		}
 
-		$order = wc_get_order( $order_id );
-		if ( ! $order ) {
-			wp_die( esc_html__( 'Invalid order ID.', 'simple-sales-tax' ) );
+		$sst_order = new SST_Order( $order );
+		if ( $sst_order->check_shipping_review( true ) ) {
+			wp_die( esc_html( $sst_order->get_shipping_review_message() ) );
+			return;
+		}
+
+		// WooCommerce would otherwise recalculate from the unsaved location.
+		if ( 'US' !== $country ) {
+			if ( $sst_order->has_reported_sale() || ( $sst_order->has_payment_evidence() && $sst_order->has_quoted_shipping_destination() ) ) {
+				wp_die( esc_html__( 'Save the shipping address and review the collected tax before recalculating this paid order.', 'simple-sales-tax' ) );
+			}
 			return;
 		}
 

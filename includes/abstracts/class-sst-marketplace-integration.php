@@ -74,7 +74,7 @@ abstract class SST_Marketplace_Integration {
         $packages          = array();
         $virtual_by_seller = array();
         $virtual_keys      = array();
-        $shipping_packages = WC()->shipping->get_packages();
+        $shipping_packages = sst_mark_cart_shipping_packages( WC()->shipping->get_packages() );
 
         foreach ( $cart->get_cart() as $cart_item_key => $cart_item ) {
             if ( ! isset( $cart_item['data'] ) || $cart_item['data']->needs_shipping() ) {
@@ -262,6 +262,11 @@ abstract class SST_Marketplace_Integration {
                 $virtual_package                = $seller_package;
                 $virtual_package['contents']    = $seller_items;
                 $virtual_package['destination'] = $virtual_destination;
+                if ( isset( $virtual_destination['sst_shipping_ref'] ) ) {
+                    $virtual_package['sst_shipping_ref'] = $virtual_destination['sst_shipping_ref'];
+                    $virtual_package['sst_uses_billing']  = $virtual_destination['sst_uses_billing'];
+                    unset( $virtual_package['destination']['sst_shipping_ref'], $virtual_package['destination']['sst_uses_billing'] );
+                }
                 $virtual_packages[]              = sst_create_package( $virtual_package );
                 $seller_items                   = array();
             }
@@ -294,15 +299,20 @@ abstract class SST_Marketplace_Integration {
      */
     protected function get_virtual_order_destination( $order ) {
         $shipping_address = sst_get_order_shipping_address( $order );
+        $from_parent = false;
         if ( 'yes' === SST_Settings::get( 'disable_virtual_split' )
             && ( empty( $shipping_address['country'] ) || empty( $shipping_address['state'] ) )
             && $order->get_parent_id()
         ) {
             // A virtual suborder can omit the shipping address used at checkout.
             $shipping_address = sst_get_order_shipping_address( $order->get_parent_id() );
+            $from_parent      = true;
         }
 
-        return sst_get_virtual_package_destination( sst_get_order_billing_address( $order ), $shipping_address );
+        $destination = sst_get_virtual_package_destination( sst_get_order_billing_address( $order ), $shipping_address, $reference );
+        $destination['sst_shipping_ref'] = $from_parent ? SST_Shipping_Destination::INDEPENDENT : $reference;
+        $destination['sst_uses_billing']  = SST_Shipping_Destination::INDEPENDENT === $reference;
+        return $destination;
     }
 
     /**

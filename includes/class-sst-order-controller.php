@@ -15,6 +15,12 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class SST_Order_Controller {
 
+	/** @var array Original item taxes during WooCommerce's address-driven recalculation. */
+	private $paid_shipping_taxes = array();
+
+	/** @var array Existing orders with a shipping update in the current REST request. */
+	private $rest_shipping_orders = array();
+
 	/**
 	 * Constructor.
 	 *
@@ -27,6 +33,11 @@ class SST_Order_Controller {
 		add_filter( 'woocommerce_hidden_order_itemmeta', array( $this, 'hide_order_item_meta' ) );
 		add_filter( 'woocommerce_order_item_get_taxes', array( $this, 'fix_shipping_tax_issue' ), 10, 2 );
 		add_action( 'woocommerce_before_order_object_save', array( $this, 'save_db_version' ) );
+		add_filter( 'woocommerce_rest_pre_insert_shop_order_object', array( $this, 'track_rest_shipping_edit' ), PHP_INT_MIN, 3 );
+		add_filter( 'rest_request_after_callbacks', array( $this, 'clear_rest_shipping_edits' ), 10, 3 );
+		add_action( 'woocommerce_order_before_calculate_taxes', array( $this, 'preserve_paid_shipping_taxes' ), PHP_INT_MAX, 2 );
+		add_action( 'woocommerce_before_order_object_save', array( $this, 'check_shipping_destination_before_save' ), PHP_INT_MAX );
+		add_action( 'woocommerce_after_order_object_save', array( $this, 'note_shipping_review_after_save' ), PHP_INT_MAX );
 		add_action( 'woocommerce_new_order', array( $this, 'add_address_verification_notes' ), 10, 2 );
 		add_action(
 			'woocommerce_order_after_calculate_totals',
@@ -45,6 +56,97 @@ class SST_Order_Controller {
 			'woocommerce_order_hide_zero_taxes',
 			array( $this, 'filter_hide_zero_taxes' )
 		);
+	}
+
+	/**
+	 * Record shipping edits before another REST pre-insert listener saves the
+	 * order. Its object changes and any resolved review are gone by tax calculation.
+	 */
+	public function track_rest_shipping_edit( $order, $request, $creating ) {
+		if ( ! $creating && $order instanceof WC_Order && $order->get_id()
+			&& ( isset( $request['shipping'] ) || isset( $order->get_changes()['shipping'] ) )
+			&& ( new SST_Order( $order ) )->should_preserve_paid_taxes()
+		) {
+			$this->rest_shipping_orders[ $order->get_id() ] = array( 'order' => $order, 'request' => $request );
+		}
+		return $order;
+	}
+
+	/** Release any unconsumed context if WooCommerce skips or aborts recalculation. */
+	public function clear_rest_shipping_edits( $response, $handler, $request ) {
+		foreach ( $this->rest_shipping_orders as $id => $context ) {
+			if ( $request === $context['request'] ) {
+				unset( $this->rest_shipping_orders[ $id ] );
+			}
+		}
+		return $response;
+	}
+
+	/**
+	 * WooCommerce (including its REST editor) recalculates native taxes for
+	 * address-only updates. Keep the line taxes already collected on a TaxCloud sale.
+	 */
+	public function preserve_paid_shipping_taxes( $args, $order ) {
+		if ( ! $order instanceof WC_Order || 'shop_order' !== $order->get_type() || ! $order->get_id() ) {
+			return;
+		}
+
+		$rest_edit = $order === ( $this->rest_shipping_orders[ $order->get_id() ]['order'] ?? null );
+		if ( ! $rest_edit ) {
+			$sst_order = new SST_Order( $order );
+			if ( ( ! isset( $order->get_changes()['shipping'] ) && ! $sst_order->get_shipping_review() )
+				|| ! $sst_order->should_preserve_paid_taxes()
+			) {
+				return;
+			}
+		}
+
+		$order_object = spl_object_id( $order );
+		$taxes        = array();
+		foreach ( $order->get_items( array( 'line_item', 'shipping', 'fee' ) ) as $item ) {
+			$taxes[ spl_object_id( $item ) ] = array( $item, $item->get_taxes( 'edit' ) );
+		}
+		$this->paid_shipping_taxes[ $order->get_id() ] = array( 'order' => $order_object, 'taxes' => $taxes );
+	}
+
+	/** Stage review metadata alongside the order edit, before WooCommerce discards the old address. */
+	public function check_shipping_destination_before_save( $order ) {
+		if ( ! $order instanceof WC_Order || 'shop_order' !== $order->get_type() || ! $order->get_id() ) {
+			return;
+		}
+		$snapshot = $this->paid_shipping_taxes[ $order->get_id() ] ?? null;
+		if ( $snapshot && spl_object_id( $order ) === $snapshot['order'] ) {
+			foreach ( $snapshot['taxes'] as list( $item, $taxes ) ) {
+				if ( $taxes !== $item->get_taxes( 'edit' ) ) {
+					$item->set_taxes( $taxes );
+				}
+			}
+			// Core has now updated its tax lines. Retain only the order identity
+			// until the after-totals callback decides whether SST should requote.
+			$this->paid_shipping_taxes[ $order->get_id() ]['taxes'] = array();
+		}
+		$changes = $order->get_changes();
+		if ( ! array_intersect_key( $changes, array( 'shipping' => true, 'date_paid' => true, 'status' => true ) )
+			&& ! $order->get_meta( '_wootax_shipping_review', true, 'edit' )
+		) {
+			return;
+		}
+		$sst_order = new SST_Order( $order );
+		// Marketplace parent orders are excluded from reporting by this filter.
+		if ( apply_filters( 'sst_should_capture_order', true, $order, $sst_order ) ) {
+			$sst_order->check_shipping_review();
+		}
+	}
+
+	/** WooCommerce persists the edit before notifying listeners or firing status transitions. */
+	public function note_shipping_review_after_save( $order ) {
+		if ( ! $order instanceof WC_Order || 'shop_order' !== $order->get_type() || ! $order->get_id() ) {
+			return;
+		}
+		$review = $order->get_meta( '_wootax_shipping_review', true, 'edit' );
+		if ( $review && $review !== $order->get_meta( '_wootax_shipping_review_noted', true, 'edit' ) ) {
+			( new SST_Order( $order ) )->add_shipping_review_note();
+		}
 	}
 
 	/** Flush verification notes after an admin/REST order first receives an ID. */
@@ -183,6 +285,12 @@ class SST_Order_Controller {
 	 * @since 5.0
 	 */
 	public function fix_shipping_tax_issue( $taxes, $item ) {
+		$snapshot = $this->paid_shipping_taxes[ $item->get_order_id() ]['taxes'][ spl_object_id( $item ) ] ?? null;
+		if ( $snapshot && $item === $snapshot[0] ) {
+			// WC_Abstract_Order::update_taxes() aggregates these values before saving.
+			$taxes = $snapshot[1];
+		}
+
 		if ( 'shipping' === $item->get_type() ) {
 			if ( isset( $taxes['total'], $taxes['total']['total'] ) ) {
 				unset( $taxes['total']['total'] );
@@ -216,6 +324,18 @@ class SST_Order_Controller {
 		// the `and_taxes` check prevents infinite recursion
 
 		if ( ! $order instanceof WC_Order || $order instanceof WC_Order_Refund ) {
+			return;
+		}
+
+		if ( $and_taxes && $order === ( $this->rest_shipping_orders[ $order->get_id() ]['order'] ?? null )
+			&& ! doing_filter( 'woocommerce_rest_pre_insert_shop_order_object' )
+		) {
+			unset( $this->rest_shipping_orders[ $order->get_id() ] );
+		}
+
+		$snapshot = $this->paid_shipping_taxes[ $order->get_id() ] ?? null;
+		if ( $snapshot && spl_object_id( $order ) === $snapshot['order'] ) {
+			unset( $this->paid_shipping_taxes[ $order->get_id() ] );
 			return;
 		}
 

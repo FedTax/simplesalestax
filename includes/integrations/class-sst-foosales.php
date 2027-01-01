@@ -82,7 +82,9 @@ class SST_FooSales {
 		);
 
 		foreach ( $packages as $key => &$package ) {
-			$package['destination'] = $destination;
+			$package['destination']      = $destination;
+			$package['sst_shipping_ref'] = SST_Shipping_Destination::INDEPENDENT;
+			unset( $package['sst_uses_billing'] );
 			// create_packages merges by origin ID; keep virtual and physical
 			// base packages distinct even though both use the storefront.
 			$package['origin'] = clone $origin;

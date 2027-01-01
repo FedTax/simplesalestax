@@ -73,7 +73,7 @@ add_filter( 'option_woocommerce_wootax_settings', function( $settings ) {
     'taxcloud_rate_limit_requests' => 5, 'taxcloud_rate_limit_window' => 60,
     'taxcloud_rate_limit_scope' => 'customer', 'taxcloud_rate_limit_skip_admin' => 'no',
     'show_rate_limit_notice' => 'no', 'force_tax_lookup' => ! empty( $context['rateLimit'] ) ? 'yes' : 'no',
-    'capture_orders_in_taxcloud' => empty( $context['manualCaptureOnly'] ) ? 'yes' : 'no', 'capture_trigger' => 'completed',
+    'capture_orders_in_taxcloud' => empty( $context['manualCaptureOnly'] ) ? 'yes' : 'no', 'capture_trigger' => $context['shippingReviewCaptureTrigger'] ?? 'completed',
     'show_zero_tax' => 'true', 'disable_virtual_split' => 'no',
     'data_mover' => ! empty( $context['dataMover'] ),
     'addresses' => array( wp_json_encode( array( 'ID' => 'cypress-origin', 'Default' => true,

@@ -27,6 +27,7 @@ namespace {
 	$test_assertions = 0;
 
 	function add_action() {}
+	function doing_action( $hook ) { return false; }
 	function add_filter() {}
 	function apply_filters( $hook, $value ) { return $value; }
 	function __( $message ) { return $message; }

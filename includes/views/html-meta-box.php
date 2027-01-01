@@ -17,7 +17,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 		?>
 	</h3>
 	<span class="sst-taxcloud-status"><?php echo esc_html( $args['status'] ); ?></span>
-	<?php if ( ! empty( $args['capture_candidate'] ) ) : ?>
+	<?php if ( ! empty( $args['shipping_review'] ) ) : ?>
+		<div class="notice notice-warning inline sst-shipping-review">
+			<p><?php echo esc_html( $args['shipping_review'] ); ?></p>
+		</div>
+	<?php elseif ( ! empty( $args['capture_candidate'] ) ) : ?>
 		<p class="sst-manual-capture">
 			<button type="button" class="button sst-capture-order"
 				data-order-id="<?php echo esc_attr( $args['order_id'] ); ?>"
